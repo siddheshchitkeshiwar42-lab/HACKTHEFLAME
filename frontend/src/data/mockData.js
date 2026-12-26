@@ -132,55 +132,113 @@ export const BENCHMARK_COMPARISON = [
 
 export const DEMO_FIND_RESPONSE = (query) => ({
   query,
+  provider: 'sample',
+  response_tokens: 142,
+  warnings: [],
   results: [
     {
       title: 'Built-in React Hooks – React Documentation',
       url: 'https://react.dev/reference/react/hooks',
       snippet:
         'Hooks let you use different React features from your components. You can either use the built-in Hooks or combine them to build your own.',
+      published_date: null,
       source_date: null,
-      trust_score: null,
+      trust_score: 0.92,
+      why_it_fits: 'Official React documentation covering built-in Hooks.',
     },
     {
       title: 'useEffect – React Reference',
       url: 'https://react.dev/reference/react/useEffect',
       snippet:
         'useEffect is a React Hook that lets you synchronize a component with an external system. Call useEffect at the top level of your component.',
+      published_date: null,
       source_date: null,
-      trust_score: null,
+      trust_score: 0.9,
+      why_it_fits: 'Direct reference for effect lifecycle and cleanup rules.',
     },
     {
       title: 'Rules of Hooks – React',
       url: 'https://react.dev/reference/rules/rules-of-hooks',
       snippet:
         'Only call Hooks at the top level. Do not call Hooks inside loops, conditions, or nested functions.',
+      published_date: null,
       source_date: null,
-      trust_score: null,
+      trust_score: 0.89,
+      why_it_fits: 'Covers mandatory constraints and exceptions for Hooks.',
     },
   ],
 });
 
 export const DEMO_INSPECT_RESPONSE = (url) => ({
   url,
-  snapshot_id: 'snap-demo-01',
-  sections: [
+  final_url: url,
+  title: 'Built-in React Hooks',
+  snapshot_id: 'snap-local-01',
+  raw_tokens: 4800,
+  clean_tokens: 2140,
+  response_tokens: 118,
+  outline: [
     {
       slice_id: 'section-001',
       heading: 'Built-in React Hooks',
-      summary: 'Overview of State, Context, Ref, Effect, and Performance Hooks.',
+      heading_path: ['Reference', 'Hooks', 'Built-in React Hooks'],
+      level: 2,
+      score: 0.94,
       relevance_score: 0.94,
+      summary: 'Overview of State, Context, Ref, Effect, and Performance Hooks.',
+      token_count: 260,
     },
     {
       slice_id: 'section-002',
       heading: 'Effect Hooks & Cleanup Conditions',
-      summary: 'When Effects run, dependency arrays, and cleanup exceptions.',
+      heading_path: ['Reference', 'Hooks', 'Effect Hooks & Cleanup Conditions'],
+      level: 2,
+      score: 0.88,
       relevance_score: 0.88,
+      summary: 'When Effects run, dependency arrays, and cleanup exceptions.',
+      token_count: 340,
     },
     {
       slice_id: 'section-003',
       heading: 'Rules & Caveats',
-      summary: 'Top-level call requirement and Strict Mode double-invocation note.',
+      heading_path: ['Reference', 'Hooks', 'Rules & Caveats'],
+      level: 2,
+      score: 0.79,
       relevance_score: 0.79,
+      summary: 'Top-level call requirement and Strict Mode double-invocation note.',
+      token_count: 190,
+    },
+  ],
+  sections: [
+    {
+      slice_id: 'section-001',
+      heading: 'Built-in React Hooks',
+      heading_path: ['Reference', 'Hooks', 'Built-in React Hooks'],
+      level: 2,
+      score: 0.94,
+      relevance_score: 0.94,
+      summary: 'Overview of State, Context, Ref, Effect, and Performance Hooks.',
+      token_count: 260,
+    },
+    {
+      slice_id: 'section-002',
+      heading: 'Effect Hooks & Cleanup Conditions',
+      heading_path: ['Reference', 'Hooks', 'Effect Hooks & Cleanup Conditions'],
+      level: 2,
+      score: 0.88,
+      relevance_score: 0.88,
+      summary: 'When Effects run, dependency arrays, and cleanup exceptions.',
+      token_count: 340,
+    },
+    {
+      slice_id: 'section-003',
+      heading: 'Rules & Caveats',
+      heading_path: ['Reference', 'Hooks', 'Rules & Caveats'],
+      level: 2,
+      score: 0.79,
+      relevance_score: 0.79,
+      summary: 'Top-level call requirement and Strict Mode double-invocation note.',
+      token_count: 190,
     },
   ],
   warnings: [],
@@ -206,21 +264,29 @@ Important Conditions:
   const returnedTokens = Math.min(max_tokens, 218);
   const originalTokens = 4800;
   const reduction = Number(((1 - returnedTokens / originalTokens) * 100).toFixed(2));
+  const heading =
+    slice_id === 'section-002'
+      ? 'Effect Hooks & Cleanup Conditions'
+      : slice_id === 'section-003'
+        ? 'Rules & Caveats'
+        : 'Built-in React Hooks';
 
   return {
     url,
+    snapshot_id: 'snap-local-01',
     slice_id,
-    heading:
-      slice_id === 'section-002'
-        ? 'Effect Hooks & Cleanup Conditions'
-        : slice_id === 'section-003'
-          ? 'Rules & Caveats'
-          : 'Built-in React Hooks',
+    heading,
+    heading_path: ['Reference', 'Hooks', heading],
+    text: fullContent,
     content: fullContent,
+    token_count: returnedTokens,
     original_tokens: originalTokens,
     returned_tokens: returnedTokens,
     token_reduction_percent: reduction,
+    max_tokens,
     evidence_status: 'sufficient',
+    kept_conditions: 2,
+    warnings: [],
   };
 };
 

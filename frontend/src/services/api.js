@@ -58,8 +58,15 @@ async function postJson(apiBaseUrl, path, body) {
       signal: controller.signal,
     });
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(`API ${res.status}: ${errText || res.statusText}`);
+      let detail = res.statusText;
+      try {
+        const errJson = await res.json();
+        detail = errJson?.detail || JSON.stringify(errJson);
+      } catch {
+        const errText = await res.text().catch(() => '');
+        if (errText) detail = errText;
+      }
+      throw new Error(`API ${res.status}: ${detail}`);
     }
     return await res.json();
   } finally {
