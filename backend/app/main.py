@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.api.find import router as find_router
 from app.api.inspect import router as inspect_router
@@ -34,6 +35,26 @@ app.include_router(open_router)
 app.include_router(find_router, prefix="/api")
 app.include_router(inspect_router, prefix="/api")
 app.include_router(open_router, prefix="/api")
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+    """Return both agent-search/1 error object and FastAPI detail."""
+    code_map = {
+        400: "blocked",
+        404: "not_found",
+        422: "unsupported",
+        502: "internal",
+        503: "internal",
+    }
+    error_code = code_map.get(exc.status_code, "internal")
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {"code": error_code, "message": str(exc.detail)},
+            "detail": exc.detail,
+        },
+    )
 
 
 @app.get("/health")

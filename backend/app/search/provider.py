@@ -1,17 +1,23 @@
-"""Search provider integration for Tavily and Exa."""
+"""Search provider integration for Tavily, Exa, and benchmark test-site search."""
 
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import quote_plus, urljoin, urlparse
 
 import httpx
+from bs4 import BeautifulSoup
+
+from app.extraction.fetcher import fetch_html
 
 TAVILY_URL = "https://api.tavily.com/search"
 EXA_URL = "https://api.exa.ai/search"
 SEARCH_TIMEOUT_S = 15.0
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
 
 _HIGH_TRUST_HOSTS = (
     "docs.",
@@ -36,6 +42,13 @@ class RawSearchHit:
     why_it_fits: str
 
 
+def _normalize_date(raw: Any) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    m = _DATE_RE.match(raw.strip())
+    return m.group(0) if m else None
+
+
 def _compute_trust_score(url: str, raw_score: float | None = None) -> float:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
@@ -52,20 +65,25 @@ def _compute_trust_score(url: str, raw_score: float | None = None) -> float:
     return round(min(1.0, score), 2)
 
 
-def _build_why_it_fits(url: str, role: str, freshness: str, published_date: str | None) -> str:
+def _build_why_it_fits(url: str, role: str | None, freshness: Any, published_date: str | None) -> str:
     host = urlparse(url).hostname or "source"
     parts = [f"Matched {host}"]
     if role:
         parts.append(f"for {role}")
     if published_date:
-        parts.append(f"(published {published_date[:10]})")
+        parts.append(f"(published {published_date})")
     elif freshness and freshness != "any":
         parts.append(f"(freshness: {freshness})")
-    return " ".join(parts)
+    return " ".join(parts)[:300]
 
 
-def _freshness_to_days(freshness: str) -> int | None:
-    f = freshness.strip().lower()
+def _freshness_to_days(freshness: str | dict[str, Any] | None) -> int | None:
+    if not freshness:
+        return None
+    if isinstance(freshness, dict):
+        days = freshness.get("max_age_days")
+        return int(days) if isinstance(days, int) and days > 0 else None
+    f = str(freshness).strip().lower()
     mapping = {
         "day": 1,
         "24h": 1,
@@ -79,17 +97,68 @@ def _freshness_to_days(freshness: str) -> int | None:
     return mapping.get(f)
 
 
+def _search_site_url(
+    search_url: str,
+    query: str,
+    max_results: int,
+    role: str | None,
+    freshness: Any,
+    account: dict[str, Any] | None = None,
+) -> list[RawSearchHit]:
+    """Search a benchmark test-site search_url by fetching and ranking its links."""
+    sep = "&" if "?" in search_url else "?"
+    target_url = f"{search_url}{sep}q={quote_plus(query)}"
+    fetched = fetch_html(target_url, account=account)
+    soup = BeautifulSoup(fetched.html, "html.parser")
+
+    query_terms = set(re.findall(r"[a-z0-9_]+", query.lower()))
+    seen_urls: set[str] = set()
+    scored_hits: list[tuple[float, RawSearchHit]] = []
+
+    for anchor in soup.find_all("a", href=True):
+        href = anchor["href"].strip()
+        if not href or href.startswith("#"):
+            continue
+        abs_url = urljoin(fetched.final_url, href)
+        parsed = urlparse(abs_url)
+        if parsed.scheme not in {"http", "https"} or abs_url in seen_urls:
+            continue
+        seen_urls.add(abs_url)
+
+        title = anchor.get_text(" ", strip=True) or abs_url
+        parent_text = anchor.parent.get_text(" ", strip=True) if anchor.parent else title
+        snippet = parent_text[:300]
+        haystack = set(re.findall(r"[a-z0-9_]+", f"{title} {snippet}".lower()))
+        overlap = len(query_terms & haystack) / max(1, len(query_terms))
+        scored_hits.append(
+            (
+                overlap,
+                RawSearchHit(
+                    title=title,
+                    url=abs_url,
+                    snippet=snippet,
+                    published_date=None,
+                    trust_score=round(min(1.0, 0.7 + overlap * 0.25), 2),
+                    why_it_fits=_build_why_it_fits(abs_url, role, freshness, None),
+                ),
+            )
+        )
+
+    scored_hits.sort(key=lambda item: item[0], reverse=True)
+    return [hit for _, hit in scored_hits[: min(max_results, 10)]]
+
+
 def _search_tavily(
     query: str,
     api_key: str,
     max_results: int,
-    role: str,
-    freshness: str,
+    role: str | None,
+    freshness: Any,
 ) -> list[RawSearchHit]:
     payload: dict[str, object] = {
         "api_key": api_key,
         "query": f"{query} {role}".strip() if role else query,
-        "max_results": max_results,
+        "max_results": min(max_results, 10),
         "search_depth": "basic",
     }
     days = _freshness_to_days(freshness)
@@ -102,12 +171,12 @@ def _search_tavily(
         data = resp.json()
 
     hits: list[RawSearchHit] = []
-    for item in data.get("results", [])[:max_results]:
+    for item in data.get("results", [])[: min(max_results, 10)]:
         url = item.get("url", "")
         if not url:
             continue
-        pub_date = item.get("published_date")
-        snippet = (item.get("content") or "").strip()[:320]
+        pub_date = _normalize_date(item.get("published_date"))
+        snippet = (item.get("content") or "").strip()[:300]
         hits.append(
             RawSearchHit(
                 title=(item.get("title") or url).strip(),
@@ -125,13 +194,13 @@ def _search_exa(
     query: str,
     api_key: str,
     max_results: int,
-    role: str,
-    freshness: str,
+    role: str | None,
+    freshness: Any,
 ) -> list[RawSearchHit]:
     payload: dict[str, object] = {
         "query": f"{query} {role}".strip() if role else query,
-        "numResults": max_results,
-        "contents": {"text": {"maxCharacters": 320}},
+        "numResults": min(max_results, 10),
+        "contents": {"text": {"maxCharacters": 300}},
     }
     days = _freshness_to_days(freshness)
     if days is not None:
@@ -148,12 +217,12 @@ def _search_exa(
         data = resp.json()
 
     hits: list[RawSearchHit] = []
-    for item in data.get("results", [])[:max_results]:
+    for item in data.get("results", [])[: min(max_results, 10)]:
         url = item.get("url", "")
         if not url:
             continue
-        pub_date = item.get("publishedDate")
-        snippet = (item.get("text") or "").strip()[:320]
+        pub_date = _normalize_date(item.get("publishedDate"))
+        snippet = (item.get("text") or "").strip()[:300]
         hits.append(
             RawSearchHit(
                 title=(item.get("title") or url).strip(),
@@ -169,13 +238,25 @@ def _search_exa(
 
 def search_web(
     query: str,
-    role: str = "",
-    freshness: str = "any",
-    max_results: int = 5,
+    role: str | None = "",
+    freshness: str | dict[str, Any] | None = None,
+    max_results: int = 10,
+    source: dict[str, Any] | None = None,
+    account: dict[str, Any] | None = None,
 ) -> tuple[str, list[RawSearchHit]]:
-    """Search using the configured provider (Tavily or Exa)."""
+    """Search using benchmark source.search_url, Tavily, or Exa."""
     if not query.strip():
         raise ValueError("Search query must not be empty")
+
+    if source and isinstance(source, dict) and source.get("search_url"):
+        return "site", _search_site_url(
+            str(source["search_url"]),
+            query=query,
+            max_results=max_results,
+            role=role,
+            freshness=freshness,
+            account=account,
+        )
 
     provider = os.getenv("SEARCH_PROVIDER", "auto").strip().lower()
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()

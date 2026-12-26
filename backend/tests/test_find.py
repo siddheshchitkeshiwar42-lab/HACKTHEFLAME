@@ -9,9 +9,11 @@ from app.search.provider import RawSearchHit
 def test_find_returns_ranked_results_and_token_count(monkeypatch) -> None:
     def fake_search_web(
         query: str,
-        role: str = "",
-        freshness: str = "any",
-        max_results: int = 5,
+        role: str | None = "",
+        freshness=None,
+        max_results: int = 10,
+        source=None,
+        account=None,
     ) -> tuple[str, list[RawSearchHit]]:
         return (
             "tavily",

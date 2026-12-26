@@ -20,6 +20,8 @@ def find_endpoint(payload: FindRequest) -> FindResponse:
             role=payload.role,
             freshness=payload.freshness,
             max_results=payload.max_results,
+            source=payload.source,
+            account=payload.account,
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc

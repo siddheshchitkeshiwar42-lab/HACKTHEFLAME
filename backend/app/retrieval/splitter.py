@@ -19,6 +19,13 @@ class Section:
     level: int
     text: str
     token_count: int
+    kind: str = "section"
+
+
+def _detect_kind(text: str) -> str:
+    if "|" in text and "---" in text:
+        return "table"
+    return "section"
 
 
 def split_markdown(markdown: str) -> list[Section]:
@@ -53,6 +60,7 @@ def split_markdown(markdown: str) -> list[Section]:
                 level=current_level,
                 text=full_text,
                 token_count=count_tokens(full_text),
+                kind=_detect_kind(full_text),
             )
         )
 

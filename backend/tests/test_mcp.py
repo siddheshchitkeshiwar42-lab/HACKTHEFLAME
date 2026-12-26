@@ -35,7 +35,7 @@ def test_mcp_find_inspect_open_roundtrip(tmp_path: Path, monkeypatch) -> None:
 
     monkeypatch.setattr(
         "app.services.pipeline.search_web",
-        lambda query, role="", freshness="any", max_results=5: (
+        lambda query, role="", freshness=None, max_results=10, source=None, account=None: (
             "tavily",
             [
                 RawSearchHit(
@@ -51,7 +51,7 @@ def test_mcp_find_inspect_open_roundtrip(tmp_path: Path, monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "app.services.pipeline.fetch_html",
-        lambda url: FetchResult(
+        lambda url, **_kwargs: FetchResult(
             url=url,
             final_url=url,
             html=SAMPLE_HTML,

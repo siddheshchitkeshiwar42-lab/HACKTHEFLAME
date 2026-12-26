@@ -21,6 +21,7 @@ def open_endpoint(payload: OpenRequest) -> OpenResponse:
             snapshot_id=payload.snapshot_id,
             query=payload.query,
             max_tokens=payload.max_tokens,
+            account=payload.account,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

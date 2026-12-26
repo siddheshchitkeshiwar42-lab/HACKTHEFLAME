@@ -67,21 +67,29 @@ def validate_public_url(url: str) -> str:
     return url.strip()
 
 
-def fetch_html(url: str) -> FetchResult:
+def fetch_html(url: str, account: dict[str, str] | None = None) -> FetchResult:
     """Fetch HTML safely with redirect validation, size limit, and timeout."""
     warnings: list[str] = []
     current_url = validate_public_url(url)
+    origin_host = (urlparse(current_url).hostname or "").lower()
+
+    base_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+    }
 
     with httpx.Client(
         timeout=REQUEST_TIMEOUT_S,
         follow_redirects=False,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
-        },
+        headers=base_headers,
     ) as client:
         for _ in range(MAX_REDIRECTS + 1):
-            with client.stream("GET", current_url) as response:
+            req_headers: dict[str, str] = {}
+            current_host = (urlparse(current_url).hostname or "").lower()
+            if account and account.get("cookie") and current_host == origin_host:
+                req_headers["Cookie"] = str(account["cookie"])
+
+            with client.stream("GET", current_url, headers=req_headers) as response:
                 if response.is_redirect:
                     location = response.headers.get("location")
                     if not location:

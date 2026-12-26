@@ -29,7 +29,7 @@ def test_inspect_and_open_roundtrip(tmp_path: Path, monkeypatch) -> None:
     db_file = tmp_path / "test_cache.db"
     monkeypatch.setenv("AGENTSEEK_DB_PATH", str(db_file))
 
-    def fake_fetch(url: str) -> FetchResult:
+    def fake_fetch(url: str, **_kwargs) -> FetchResult:
         return FetchResult(
             url=url,
             final_url=url,
@@ -101,7 +101,7 @@ def test_api_prefix_routes_match_frontend_contract(tmp_path: Path, monkeypatch) 
     monkeypatch.setenv("AGENTSEEK_DB_PATH", str(tmp_path / "frontend_contract.db"))
     monkeypatch.setattr(
         "app.services.pipeline.fetch_html",
-        lambda url: FetchResult(
+        lambda url, **_kwargs: FetchResult(
             url=url,
             final_url=url,
             html=SAMPLE_HTML,

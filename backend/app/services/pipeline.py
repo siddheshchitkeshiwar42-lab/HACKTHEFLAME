@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from app.database.cache import get_latest_snapshot_by_url, get_snapshot, save_snapshot
 from app.extraction.cleaner import clean_html
@@ -14,6 +15,7 @@ from app.models import (
     InspectResponse,
     OpenResponse,
     OutlineItem,
+    WarningItem,
 )
 from app.retrieval.ranker import rank_sections
 from app.retrieval.selector import select_within_budget
@@ -21,11 +23,29 @@ from app.retrieval.splitter import split_markdown
 from app.search.provider import search_web
 
 
+def _to_warning_items(messages: list[str]) -> list[WarningItem]:
+    items: list[WarningItem] = []
+    for msg in messages:
+        lower = msg.lower()
+        if "login" in lower or "401" in lower or "403" in lower:
+            code = "login_required"
+        elif "not found" in lower or "404" in lower:
+            code = "not_found"
+        elif "truncat" in lower or "partial" in lower or "empty" in lower:
+            code = "partial"
+        else:
+            code = "other"
+        items.append(WarningItem(code=code, detail=msg[:300]))
+    return items
+
+
 def find_pages(
     query: str,
-    role: str = "",
-    freshness: str = "any",
-    max_results: int = 5,
+    role: str | None = "",
+    freshness: str | dict[str, Any] | None = None,
+    max_results: int = 10,
+    source: dict[str, Any] | None = None,
+    account: dict[str, Any] | None = None,
 ) -> FindResponse:
     """Search for ranked URLs and count response tokens."""
     provider, hits = search_web(
@@ -33,22 +53,27 @@ def find_pages(
         role=role,
         freshness=freshness,
         max_results=max_results,
+        source=source,
+        account=account,
     )
     results = [
         FindResultItem(
-            title=h.title,
             url=h.url,
+            title=h.title,
+            date=h.published_date,
+            trust=h.trust_score,
+            why=h.why_it_fits[:300],
             snippet=h.snippet,
             published_date=h.published_date,
             source_date=h.published_date,
             trust_score=h.trust_score,
             why_it_fits=h.why_it_fits,
         )
-        for h in hits
+        for h in hits[:10]
     ]
-    warnings: list[str] = []
+    warnings: list[WarningItem] = []
     if not results:
-        warnings.append("Search provider returned 0 results for this query.")
+        warnings.append(WarningItem(code="not_found", detail="Search provider returned 0 results for this query."))
 
     payload_text = json.dumps([r.model_dump() for r in results])
     return FindResponse(
@@ -60,9 +85,13 @@ def find_pages(
     )
 
 
-def inspect_page(url: str, query: str) -> InspectResponse:
+def inspect_page(
+    url: str,
+    query: str = "",
+    account: dict[str, Any] | None = None,
+) -> InspectResponse:
     """Fetch, clean, split, rank, cache, and return a page outline without full body text."""
-    fetched = fetch_html(url)
+    fetched = fetch_html(url, account=account)
     cleaned = clean_html(
         html=fetched.html,
         final_url=fetched.final_url,
@@ -70,7 +99,7 @@ def inspect_page(url: str, query: str) -> InspectResponse:
         warnings=fetched.warnings,
     )
     sections = split_markdown(cleaned.markdown)
-    ranked = rank_sections(sections, query)
+    ranked = rank_sections(sections, query)[:200]
 
     snapshot_id = save_snapshot(
         url=cleaned.url,
@@ -85,11 +114,18 @@ def inspect_page(url: str, query: str) -> InspectResponse:
     outline = []
     for item in ranked:
         sec = item.section
-        body_lines = [ln.strip() for ln in sec.text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        body_lines = [
+            ln.strip()
+            for ln in sec.text.splitlines()
+            if ln.strip() and not ln.lstrip().startswith("#")
+        ]
         summary = " ".join(body_lines)[:180]
         outline.append(
             OutlineItem(
                 slice_id=sec.slice_id,
+                kind=sec.kind,
+                title=sec.heading,
+                tokens=sec.token_count,
                 heading=sec.heading,
                 heading_path=sec.heading_path,
                 level=sec.level,
@@ -113,7 +149,7 @@ def inspect_page(url: str, query: str) -> InspectResponse:
         raw_tokens=cleaned.raw_tokens,
         clean_tokens=cleaned.clean_tokens,
         response_tokens=response_tokens,
-        warnings=cleaned.warnings,
+        warnings=_to_warning_items(cleaned.warnings),
     )
 
 
@@ -123,19 +159,20 @@ def open_slice(
     snapshot_id: str | None = None,
     query: str = "",
     max_tokens: int = 800,
+    account: dict[str, Any] | None = None,
 ) -> OpenResponse:
     """Return a single section slice within max_tokens from cache (or re-fetch if needed)."""
     validate_public_url(url)
-    warnings: list[str] = []
+    raw_warnings: list[str] = []
 
     snapshot = get_snapshot(snapshot_id) if snapshot_id else None
     if snapshot is None:
         if snapshot_id:
-            warnings.append(f"Snapshot {snapshot_id!r} not found; falling back to cache/refetch.")
+            raw_warnings.append(f"Snapshot {snapshot_id!r} not found; falling back to cache/refetch.")
         snapshot = get_latest_snapshot_by_url(url)
 
     if snapshot is None:
-        fetched = fetch_html(url)
+        fetched = fetch_html(url, account=account)
         cleaned = clean_html(
             html=fetched.html,
             final_url=fetched.final_url,
@@ -155,13 +192,18 @@ def open_slice(
         snapshot = get_snapshot(new_id)
         assert snapshot is not None
 
-    warnings.extend(snapshot.warnings)
+    raw_warnings.extend(snapshot.warnings)
 
     target = next((s for s in snapshot.sections if s.slice_id == slice_id), None)
     if target is None:
         raise KeyError(f"slice_id {slice_id!r} not found in snapshot {snapshot.snapshot_id!r}")
 
     selected = select_within_budget(target, max_tokens=max_tokens, query=query)
+    if selected.evidence_status != "complete":
+        raw_warnings.append(
+            f"Slice truncated to {selected.token_count}/{target.token_count} tokens ({selected.evidence_status})."
+        )
+
     orig_tokens = snapshot.raw_tokens or snapshot.clean_tokens or selected.token_count
     reduction = round((1.0 - (selected.token_count / orig_tokens)) * 100.0, 2) if orig_tokens > 0 else 0.0
 
@@ -169,10 +211,12 @@ def open_slice(
         url=snapshot.final_url,
         snapshot_id=snapshot.snapshot_id,
         slice_id=target.slice_id,
+        kind=target.kind,
+        content=selected.text,
+        date=None,
         heading=target.heading,
         heading_path=target.heading_path,
         text=selected.text,
-        content=selected.text,
         token_count=selected.token_count,
         returned_tokens=selected.token_count,
         original_tokens=orig_tokens,
@@ -180,5 +224,5 @@ def open_slice(
         max_tokens=selected.max_tokens,
         evidence_status=selected.evidence_status,
         kept_conditions=selected.kept_conditions,
-        warnings=warnings,
+        warnings=_to_warning_items(raw_warnings),
     )

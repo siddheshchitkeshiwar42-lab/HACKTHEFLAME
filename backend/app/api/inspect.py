@@ -15,7 +15,7 @@ router = APIRouter(tags=["inspect"])
 def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
     """Return a ranked outline, snapshot_id, and warnings for a URL."""
     try:
-        return inspect_page(url=payload.url, query=payload.query)
+        return inspect_page(url=payload.url, query=payload.query, account=payload.account)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
