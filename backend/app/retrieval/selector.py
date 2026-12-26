@@ -1,0 +1,225 @@
+"""Token-budgeted passage selector that preserves conditions and exceptions."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from app.metrics.tokens import count_tokens
+from app.retrieval.splitter import Section
+
+_WORD_RE = re.compile(r"[a-z0-9_]+")
+_CONDITION_RE = re.compile(
+    r"\b("
+    r"except|exception|unless|only if|provided that|warning|caution|"
+    r"important|deprecated|must not|must|cannot|never|requires|"
+    r"limitation|caveat|availability|not supported|do not"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass
+class SelectedEvidence:
+    text: str
+    token_count: int
+    max_tokens: int
+    evidence_status: str  # "complete" | "partial" | "insufficient"
+    kept_conditions: int
+
+
+def _split_blocks(text: str) -> list[str]:
+    """Split text into paragraph/code blocks without breaking fenced code blocks."""
+    blocks: list[str] = []
+    current: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            ch = stripped[0]
+            run = len(stripped) - len(stripped.lstrip(ch))
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+                fence_len = run
+            elif ch == fence_char and run >= fence_len:
+                in_fence = False
+            current.append(line)
+            continue
+
+        if not in_fence and not line.strip():
+            if current:
+                blocks.append("\n".join(current).strip())
+                current = []
+        else:
+            current.append(line)
+
+    if current:
+        blocks.append("\n".join(current).strip())
+
+    return [b for b in blocks if b]
+
+
+def _is_condition_block(block: str) -> bool:
+    return bool(_CONDITION_RE.search(block))
+
+
+def _query_overlap_score(block: str, query_terms: set[str]) -> float:
+    if not query_terms:
+        return 0.0
+    words = set(_WORD_RE.findall(block.lower()))
+    if not words:
+        return 0.0
+    return len(words & query_terms) / len(query_terms)
+
+
+def select_within_budget(
+    section: Section,
+    max_tokens: int,
+    query: str = "",
+) -> SelectedEvidence:
+    """Select evidence from a section within max_tokens while keeping conditions/exceptions."""
+    if max_tokens <= 0:
+        return SelectedEvidence(
+            text="",
+            token_count=0,
+            max_tokens=max_tokens,
+            evidence_status="insufficient",
+            kept_conditions=0,
+        )
+
+    if section.token_count <= max_tokens:
+        cond_count = sum(1 for b in _split_blocks(section.text) if _is_condition_block(b))
+        return SelectedEvidence(
+            text=section.text,
+            token_count=section.token_count,
+            max_tokens=max_tokens,
+            evidence_status="complete",
+            kept_conditions=cond_count,
+        )
+
+    blocks = _split_blocks(section.text)
+    if not blocks:
+        return SelectedEvidence(
+            text="",
+            token_count=0,
+            max_tokens=max_tokens,
+            evidence_status="insufficient",
+            kept_conditions=0,
+        )
+
+    # Keep leading heading block if present
+    has_heading = blocks[0].startswith("#")
+    heading_block = blocks[0] if has_heading else ""
+    body_blocks = blocks[1:] if has_heading else blocks
+
+    query_terms = set(_WORD_RE.findall(query.lower())) if query else set()
+
+    # Score body blocks: prioritize query relevance, with a moderate boost for conditions
+    scored: list[tuple[int, float, bool, str, int]] = []
+    for idx, block in enumerate(body_blocks):
+        is_cond = _is_condition_block(block)
+        rel = _query_overlap_score(block, query_terms)
+        priority = (rel * 2.0) + (0.25 if is_cond else 0.0) + (0.05 if idx == 0 else 0.0)
+        tok = count_tokens(block)
+        scored.append((idx, priority, is_cond, block, tok))
+
+    # Select highest-priority blocks within token budget
+    used_tokens = count_tokens(heading_block) if heading_block else 0
+    ellipsis_overhead = count_tokens("...") + 2
+    selected_indices: set[int] = set()
+    truncated_blocks: dict[int, str] = {}
+    kept_conditions = 0
+
+    for idx, _prio, is_cond, block, tok in sorted(
+        scored, key=lambda item: (-item[1], item[0])
+    ):
+        extra = tok + ellipsis_overhead
+        if used_tokens + extra <= max_tokens:
+            selected_indices.add(idx)
+            used_tokens += tok + 2
+            if is_cond:
+                kept_conditions += 1
+        elif max_tokens - used_tokens >= 40:
+            # Partially fit the next high-priority block into remaining budget
+            remaining = max_tokens - used_tokens - ellipsis_overhead
+            if remaining > 15:
+                words = block.split()
+                partial = ""
+                for w in words:
+                    cand = f"{partial} {w}".strip()
+                    if count_tokens(cand) > remaining:
+                        break
+                    partial = cand
+                if partial:
+                    selected_indices.add(idx)
+                    truncated_blocks[idx] = f"{partial}..."
+                    used_tokens += count_tokens(truncated_blocks[idx]) + 2
+                    if is_cond:
+                        kept_conditions += 1
+            break
+
+    if not selected_indices:
+        # Fallback: truncate the highest-priority body block to fit
+        best = max(scored, key=lambda item: (item[1], -item[0]))
+        prefix = f"{heading_block}\n\n" if heading_block else ""
+        words = best[3].split()
+        truncated = ""
+        for w in words:
+            candidate = f"{prefix}{truncated} {w}".strip()
+            if count_tokens(candidate) > max_tokens:
+                break
+            truncated = f"{truncated} {w}".strip()
+        final_text = f"{prefix}{truncated}".strip()
+        final_tokens = count_tokens(final_text)
+        return SelectedEvidence(
+            text=final_text,
+            token_count=final_tokens,
+            max_tokens=max_tokens,
+            evidence_status="partial" if truncated else "insufficient",
+            kept_conditions=1 if (truncated and best[2]) else 0,
+        )
+
+    # Reconstruct in original document order
+    parts: list[str] = []
+    if heading_block:
+        parts.append(heading_block)
+
+    prev_idx = -1
+    for idx in sorted(selected_indices):
+        if prev_idx != -1 and idx > prev_idx + 1:
+            parts.append("...")
+        elif prev_idx == -1 and idx > 0 and heading_block:
+            parts.append("...")
+        parts.append(truncated_blocks.get(idx, body_blocks[idx]))
+        prev_idx = idx
+
+    if prev_idx < len(body_blocks) - 1:
+        parts.append("...")
+
+    final_text = "\n\n".join(parts)
+    final_tokens = count_tokens(final_text)
+
+    # Safety trim if joining overhead pushed just over max_tokens
+    while final_tokens > max_tokens and len(selected_indices) > 1:
+        drop_idx = min(
+            selected_indices,
+            key=lambda i: next(s[1] for s in scored if s[0] == i),
+        )
+        selected_indices.remove(drop_idx)
+        parts = [heading_block] if heading_block else []
+        for idx in sorted(selected_indices):
+            parts.append(truncated_blocks.get(idx, body_blocks[idx]))
+        final_text = "\n\n".join(parts)
+        final_tokens = count_tokens(final_text)
+
+    return SelectedEvidence(
+        text=final_text,
+        token_count=final_tokens,
+        max_tokens=max_tokens,
+        evidence_status="partial",
+        kept_conditions=kept_conditions,
+    )
