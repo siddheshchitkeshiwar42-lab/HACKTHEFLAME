@@ -26,6 +26,7 @@ class CachedSnapshot:
     warnings: list[str]
     sections: list[Section]
     created_at: str
+    query: str = ""
 
 
 def _get_db_path() -> Path:
@@ -49,10 +50,14 @@ def _connect() -> sqlite3.Connection:
             clean_tokens INTEGER NOT NULL,
             warnings_json TEXT NOT NULL,
             sections_json TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            query TEXT NOT NULL DEFAULT ''
         )
         """
     )
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(snapshots)").fetchall()}
+    if "query" not in cols:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN query TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_url ON snapshots(url, created_at DESC)")
     conn.commit()
     return conn
@@ -66,6 +71,7 @@ def save_snapshot(
     clean_tokens: int,
     warnings: list[str],
     sections: list[Section],
+    query: str = "",
 ) -> str:
     """Persist a parsed page snapshot and return its snapshot_id."""
     snapshot_id = uuid.uuid4().hex[:12]
@@ -87,8 +93,8 @@ def save_snapshot(
             """
             INSERT INTO snapshots (
                 snapshot_id, url, final_url, title, raw_tokens, clean_tokens,
-                warnings_json, sections_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                warnings_json, sections_json, created_at, query
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 snapshot_id,
@@ -100,6 +106,7 @@ def save_snapshot(
                 json.dumps(warnings),
                 json.dumps(sections_payload),
                 created_at,
+                query or "",
             ),
         )
         conn.commit()
@@ -109,6 +116,7 @@ def save_snapshot(
 
 def _row_to_snapshot(row: sqlite3.Row) -> CachedSnapshot:
     sections = [Section(**item) for item in json.loads(row["sections_json"])]
+    row_keys = row.keys()
     return CachedSnapshot(
         snapshot_id=row["snapshot_id"],
         url=row["url"],
@@ -119,6 +127,7 @@ def _row_to_snapshot(row: sqlite3.Row) -> CachedSnapshot:
         warnings=json.loads(row["warnings_json"]),
         sections=sections,
         created_at=row["created_at"],
+        query=row["query"] if "query" in row_keys else "",
     )
 
 

@@ -61,3 +61,53 @@ Important: Requests must not exceed 2 MB, unless you use the batch endpoint; oth
     assert result.token_count <= 65
     assert result.kept_conditions >= 1
     assert "must not exceed 2 MB" in result.text
+
+
+def test_rank_sections_preserves_compound_identifiers() -> None:
+    md = """## Character Sets
+
+| Name | MIBenum |
+| --- | --- |
+| UTF-16BE | 1013 |
+| UTF-16LE | 1014 |
+| UTF-32BE | 1018 |
+
+## Notes
+
+General encoding overview.
+"""
+    sections = split_markdown(md)
+    ranked = rank_sections(sections, "MIBenum for UTF-16BE")
+    assert ranked[0].section.heading == "Character Sets"
+    assert ranked[0].score > ranked[-1].score
+
+
+def test_select_within_budget_keeps_markdown_table_header_and_matching_row() -> None:
+    rows = "\n".join(f"| Country {i} | {i} | {i * 2} | {i * 3} |" for i in range(1, 20))
+    md = f"""## Medal Table
+
+| Country | Gold | Silver | Bronze |
+| --- | --- | --- | --- |
+{rows}
+| France | 8 | 5 | 16 |
+"""
+    sections = split_markdown(md)
+    sec = sections[0]
+    result = select_within_budget(sec, max_tokens=95, query="France bronze medals")
+    assert result.token_count <= 95
+    assert "| Country | Gold | Silver | Bronze |" in result.text
+    assert "| --- | --- | --- | --- |" in result.text
+    assert "| France | 8 | 5 | 16 |" in result.text
+
+
+def test_select_within_budget_prefers_complete_sentence_for_exact_quote() -> None:
+    md = """## Majority Opinion
+
+Background context discussing the procedural history of the case over several decades and earlier lower court filings that are not the holding. Another sentence summarizes the parties' briefs and oral arguments presented to the court earlier in the term. We conclude that separate educational facilities are inherently unequal. Additional remarks describe later administrative proceedings.
+"""
+    sections = split_markdown(md)
+    sec = sections[0]
+    result = select_within_budget(sec, max_tokens=60, query="separate educational facilities inherently unequal")
+    assert result.token_count <= 60
+    assert "We conclude that separate educational facilities are inherently unequal." in result.text
+

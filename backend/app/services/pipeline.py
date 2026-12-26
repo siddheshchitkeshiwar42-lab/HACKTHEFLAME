@@ -109,8 +109,10 @@ def inspect_page(
         clean_tokens=cleaned.clean_tokens,
         warnings=cleaned.warnings,
         sections=sections,
+        query=query,
     )
 
+    query_terms = {t for t in query.lower().split() if len(t) > 1}
     outline = []
     for item in ranked:
         sec = item.section
@@ -120,6 +122,13 @@ def inspect_page(
             if ln.strip() and not ln.lstrip().startswith("#")
         ]
         summary = " ".join(body_lines)[:180]
+        if query_terms and body_lines:
+            best_line = max(
+                body_lines,
+                key=lambda ln: sum(1 for t in query_terms if t in ln.lower()),
+            )
+            if any(t in best_line.lower() for t in query_terms):
+                summary = best_line[:200]
         outline.append(
             OutlineItem(
                 slice_id=sec.slice_id,
@@ -188,6 +197,7 @@ def open_slice(
             clean_tokens=cleaned.clean_tokens,
             warnings=cleaned.warnings,
             sections=sections,
+            query=query,
         )
         snapshot = get_snapshot(new_id)
         assert snapshot is not None
@@ -198,7 +208,8 @@ def open_slice(
     if target is None:
         raise KeyError(f"slice_id {slice_id!r} not found in snapshot {snapshot.snapshot_id!r}")
 
-    selected = select_within_budget(target, max_tokens=max_tokens, query=query)
+    effective_query = query.strip() or snapshot.query
+    selected = select_within_budget(target, max_tokens=max_tokens, query=effective_query)
     if selected.evidence_status != "complete":
         raw_warnings.append(
             f"Slice truncated to {selected.token_count}/{target.token_count} tokens ({selected.evidence_status})."

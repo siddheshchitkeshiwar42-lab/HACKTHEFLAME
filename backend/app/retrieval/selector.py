@@ -8,12 +8,15 @@ from dataclasses import dataclass
 from app.metrics.tokens import count_tokens
 from app.retrieval.splitter import Section
 
-_WORD_RE = re.compile(r"[a-z0-9_]+")
+_WORD_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*|[a-z0-9]+")
+_SPLIT_PART_RE = re.compile(r"[a-z0-9]+")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
 _CONDITION_RE = re.compile(
     r"\b("
     r"except|exception|unless|only if|provided that|warning|caution|"
     r"important|deprecated|must not|must|cannot|never|requires|"
-    r"limitation|caveat|availability|not supported|do not"
+    r"limitation|caveat|availability|not supported|do not|shall not|forbidden"
     r")\b",
     re.IGNORECASE,
 )
@@ -67,10 +70,76 @@ def _is_condition_block(block: str) -> bool:
     return bool(_CONDITION_RE.search(block))
 
 
+def _extract_terms(text: str) -> set[str]:
+    lower = text.lower()
+    terms = set(_WORD_RE.findall(lower))
+    terms.update(_SPLIT_PART_RE.findall(lower))
+    return terms
+
+
+def _is_markdown_table(block: str) -> bool:
+    lines = [ln for ln in block.splitlines() if ln.strip()]
+    return len(lines) >= 2 and "|" in lines[0] and bool(_TABLE_SEP_RE.match(lines[1]))
+
+
+def _trim_table_by_rows(block: str, remaining_tokens: int, query_terms: set[str]) -> str:
+    """Keep table header + separator row and the highest-scoring complete rows within budget."""
+    lines = [ln for ln in block.splitlines() if ln.strip()]
+    if len(lines) < 3:
+        return ""
+    header = lines[:2]
+    data_rows = lines[2:]
+    header_text = "\n".join(header)
+    used = count_tokens(header_text)
+    if used >= remaining_tokens:
+        return ""
+
+    scored_rows: list[tuple[int, float, str, int]] = []
+    for i, row in enumerate(data_rows):
+        row_terms = _extract_terms(row)
+        overlap = (len(row_terms & query_terms) / len(query_terms)) if query_terms else 0.0
+        scored_rows.append((i, overlap, row, count_tokens(row)))
+
+    picked: set[int] = set()
+    for i, _score, _row, tok in sorted(scored_rows, key=lambda item: (-item[1], item[0])):
+        if used + tok + 1 <= remaining_tokens:
+            picked.add(i)
+            used += tok + 1
+
+    if not picked:
+        return ""
+    return "\n".join([*header, *(data_rows[i] for i in sorted(picked))])
+
+
+def _trim_prose_by_sentences(block: str, remaining_tokens: int, query_terms: set[str]) -> str:
+    """Select complete high-relevance or condition sentences within budget."""
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(block) if s.strip()]
+    if len(sentences) <= 1:
+        return ""
+
+    scored_sents: list[tuple[int, float, str, int]] = []
+    for i, sent in enumerate(sentences):
+        terms = _extract_terms(sent)
+        rel = (len(terms & query_terms) / len(query_terms)) if query_terms else 0.0
+        cond_boost = 0.25 if _is_condition_block(sent) else 0.0
+        scored_sents.append((i, rel * 2.0 + cond_boost + (0.05 if i == 0 else 0.0), sent, count_tokens(sent)))
+
+    picked: set[int] = set()
+    used = 0
+    for i, _score, _sent, tok in sorted(scored_sents, key=lambda item: (-item[1], item[0])):
+        if used + tok + 1 <= remaining_tokens:
+            picked.add(i)
+            used += tok + 1
+
+    if not picked:
+        return ""
+    return " ".join(sentences[i] for i in sorted(picked))
+
+
 def _query_overlap_score(block: str, query_terms: set[str]) -> float:
     if not query_terms:
         return 0.0
-    words = set(_WORD_RE.findall(block.lower()))
+    words = _extract_terms(block)
     if not words:
         return 0.0
     return len(words & query_terms) / len(query_terms)
@@ -116,7 +185,7 @@ def select_within_budget(
     heading_block = blocks[0] if has_heading else ""
     body_blocks = blocks[1:] if has_heading else blocks
 
-    query_terms = set(_WORD_RE.findall(query.lower())) if query else set()
+    query_terms = _extract_terms(query) if query else set()
 
     # Score body blocks: prioritize query relevance, with a moderate boost for conditions
     scored: list[tuple[int, float, bool, str, int]] = []
@@ -144,20 +213,27 @@ def select_within_budget(
             if is_cond:
                 kept_conditions += 1
         elif max_tokens - used_tokens >= 40:
-            # Partially fit the next high-priority block into remaining budget
+            # Prefer row-safe table trimming or sentence-safe prose trimming
             remaining = max_tokens - used_tokens - ellipsis_overhead
             if remaining > 15:
-                words = block.split()
                 partial = ""
-                for w in words:
-                    cand = f"{partial} {w}".strip()
-                    if count_tokens(cand) > remaining:
-                        break
-                    partial = cand
+                if _is_markdown_table(block):
+                    partial = _trim_table_by_rows(block, remaining, query_terms)
+                elif not block.lstrip().startswith(("```", "~~~")):
+                    partial = _trim_prose_by_sentences(block, remaining, query_terms)
+                if not partial and not _is_markdown_table(block):
+                    words = block.split()
+                    for w in words:
+                        cand = f"{partial} {w}".strip()
+                        if count_tokens(cand) > remaining:
+                            break
+                        partial = cand
+                    if partial:
+                        partial = f"{partial}..."
                 if partial:
                     selected_indices.add(idx)
-                    truncated_blocks[idx] = f"{partial}..."
-                    used_tokens += count_tokens(truncated_blocks[idx]) + 2
+                    truncated_blocks[idx] = partial
+                    used_tokens += count_tokens(partial) + 2
                     if is_cond:
                         kept_conditions += 1
             break

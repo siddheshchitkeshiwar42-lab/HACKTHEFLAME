@@ -28,8 +28,51 @@ _HIGH_TRUST_HOSTS = (
     "github.com",
     "wikipedia.org",
     "ietf.org",
+    "rfc-editor.org",
+    "iana.org",
     "w3.org",
+    "sec.gov",
+    "go.dev",
+    "djangoproject.com",
+    "ruby-lang.org",
+    "aclanthology.org",
+    "postgresql.org",
+    "supremecourt.gov",
+    "law.cornell.edu",
 )
+
+_ROLE_KEYWORDS: dict[str, str] = {
+    "finance": "pricing billing free tier cost monthly",
+    "engineering": "limits memory cpu quotas architecture",
+    "security": "isolation encryption kms sandbox security",
+}
+
+_PRERELEASE_RE = re.compile(r"\b(rc\d*|beta\d*|alpha\d*|preview|patch)\b", re.IGNORECASE)
+_INITIAL_RELEASE_RE = re.compile(
+    r"\b(initial release|first released|first stable|first ship|not a patch|not release candidates)\b",
+    re.IGNORECASE,
+)
+
+
+def _expand_query_for_role(query: str, role: str | None) -> str:
+    if not role:
+        return query
+    role_lower = role.lower()
+    extras = [kw for key, kw in _ROLE_KEYWORDS.items() if key in role_lower]
+    if extras:
+        return f"{query} {' '.join(extras)}".strip()
+    return f"{query} {role}".strip()
+
+
+def _release_adjustment(url: str, title: str, query: str) -> float:
+    if not _INITIAL_RELEASE_RE.search(query):
+        return 0.0
+    haystack = f"{url} {title}"
+    if _PRERELEASE_RE.search(haystack):
+        return -0.2
+    if re.search(r"release[-_ ]?notes|announce|releases/", haystack, re.IGNORECASE):
+        return 0.1
+    return 0.0
 
 
 @dataclass
@@ -157,7 +200,7 @@ def _search_tavily(
 ) -> list[RawSearchHit]:
     payload: dict[str, object] = {
         "api_key": api_key,
-        "query": f"{query} {role}".strip() if role else query,
+        "query": _expand_query_for_role(query, role),
         "max_results": min(max_results, 10),
         "search_depth": "basic",
     }
@@ -177,13 +220,15 @@ def _search_tavily(
             continue
         pub_date = _normalize_date(item.get("published_date"))
         snippet = (item.get("content") or "").strip()[:300]
+        title = (item.get("title") or url).strip()
+        trust = round(min(1.0, max(0.0, _compute_trust_score(url, item.get("score")) + _release_adjustment(url, title, query))), 2)
         hits.append(
             RawSearchHit(
-                title=(item.get("title") or url).strip(),
+                title=title,
                 url=url,
                 snippet=snippet,
                 published_date=pub_date,
-                trust_score=_compute_trust_score(url, item.get("score")),
+                trust_score=trust,
                 why_it_fits=_build_why_it_fits(url, role, freshness, pub_date),
             )
         )
@@ -198,7 +243,7 @@ def _search_exa(
     freshness: Any,
 ) -> list[RawSearchHit]:
     payload: dict[str, object] = {
-        "query": f"{query} {role}".strip() if role else query,
+        "query": _expand_query_for_role(query, role),
         "numResults": min(max_results, 10),
         "contents": {"text": {"maxCharacters": 300}},
     }
@@ -223,13 +268,15 @@ def _search_exa(
             continue
         pub_date = _normalize_date(item.get("publishedDate"))
         snippet = (item.get("text") or "").strip()[:300]
+        title = (item.get("title") or url).strip()
+        trust = round(min(1.0, max(0.0, _compute_trust_score(url, item.get("score")) + _release_adjustment(url, title, query))), 2)
         hits.append(
             RawSearchHit(
-                title=(item.get("title") or url).strip(),
+                title=title,
                 url=url,
                 snippet=snippet,
                 published_date=pub_date,
-                trust_score=_compute_trust_score(url, item.get("score")),
+                trust_score=trust,
                 why_it_fits=_build_why_it_fits(url, role, freshness, pub_date),
             )
         )
