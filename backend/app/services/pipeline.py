@@ -217,6 +217,13 @@ def _build_outline(ranked) -> list[OutlineItem]:
             if ln.strip() and not ln.lstrip().startswith("#")
         ]
         summary = " ".join(body_lines)[:180]
+        if query_terms and body_lines:
+            best_line = max(
+                body_lines,
+                key=lambda ln: sum(1 for t in query_terms if t in ln.lower()),
+            )
+            if any(t in best_line.lower() for t in query_terms):
+                summary = best_line[:200]
         outline.append(
             OutlineItem(
                 slice_id=sec.slice_id,
