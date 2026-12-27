@@ -44,10 +44,19 @@ def get_cache_max_age_seconds() -> int:
     return DEFAULT_CACHE_MAX_AGE_S
 
 
+def _ensure_column(conn: sqlite3.Connection, cols: set[str], name: str, ddl: str) -> None:
+    if name not in cols:
+        try:
+            conn.execute(f"ALTER TABLE snapshots ADD COLUMN {name} {ddl}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
 def _connect() -> sqlite3.Connection:
     db_path = _get_db_path()
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=15.0)
     conn.row_factory = sqlite3.Row
     conn.execute(
         """
@@ -68,12 +77,9 @@ def _connect() -> sqlite3.Connection:
         """
     )
     cols = {row["name"] for row in conn.execute("PRAGMA table_info(snapshots)").fetchall()}
-    if "fetched_at" not in cols:
-        conn.execute("ALTER TABLE snapshots ADD COLUMN fetched_at TEXT")
-    if "source_date" not in cols:
-        conn.execute("ALTER TABLE snapshots ADD COLUMN source_date TEXT")
-    if "query" not in cols:
-        conn.execute("ALTER TABLE snapshots ADD COLUMN query TEXT NOT NULL DEFAULT ''")
+    _ensure_column(conn, cols, "fetched_at", "TEXT")
+    _ensure_column(conn, cols, "source_date", "TEXT")
+    _ensure_column(conn, cols, "query", "TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_url ON snapshots(url, created_at DESC)")
     conn.commit()
     return conn
