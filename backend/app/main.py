@@ -7,6 +7,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.answer_evidence import router as answer_evidence_router
 from app.api.find import router as find_router
 from app.api.inspect import router as inspect_router
 from app.api.open import router as open_router
@@ -35,6 +36,7 @@ app.include_router(open_router)
 app.include_router(find_router, prefix="/api")
 app.include_router(inspect_router, prefix="/api")
 app.include_router(open_router, prefix="/api")
+app.include_router(answer_evidence_router, prefix="/api")
 
 
 @app.exception_handler(HTTPException)

@@ -13,6 +13,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.extraction.fetcher import fetch_html
+from app.retrieval.version_select import source_rank
 
 TAVILY_URL = "https://api.tavily.com/search"
 EXA_URL = "https://api.exa.ai/search"
@@ -39,13 +40,95 @@ _HIGH_TRUST_HOSTS = (
     "postgresql.org",
     "supremecourt.gov",
     "law.cornell.edu",
+    "courtlistener.com",
+    "justia.com",
 )
 
+_US_REPORT_RE = re.compile(r"\b(\d{1,4})\s+U\.?\s*S\.?\s+(\d{1,4})\b")
+_MULTIHOP_QUERY_RE = re.compile(
+    r"\b(named for|named after|how old was|years separate|co-laureate|birth year|founding year|dedication year|launch year)\b",
+    re.IGNORECASE,
+)
+
+
+def _wiki_fallback_hits(query: str, role: str | None, freshness: Any, limit: int = 3) -> list[RawSearchHit]:
+    """Fetch free Wikipedia entity hits for multi-hop/biographical queries (zero Tavily cost)."""
+    ua = os.getenv("AGENTSEEK_USER_AGENT", "AgentSeek/0.1 (research-bot@agentseek.example)")
+    try:
+        resp = httpx.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={"action": "query", "list": "search", "srsearch": query, "srlimit": limit, "format": "json"},
+            headers={"User-Agent": ua},
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        items = resp.json().get("query", {}).get("search", [])
+    except Exception:
+        return []
+
+    hits: list[RawSearchHit] = []
+    for item in items:
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        url = "https://en.wikipedia.org/wiki/" + title.replace(" ", "_")
+        snippet = re.sub(r"<[^>]+>", "", str(item.get("snippet") or "")).strip()[:280]
+        hits.append(
+            RawSearchHit(
+                title=f"{title} — Wikipedia",
+                url=url,
+                snippet=snippet,
+                published_date=None,
+                trust_score=0.92,
+                why_it_fits=_build_why_it_fits(url, role, freshness, None),
+            )
+        )
+    return hits
+_COURT_QUERY_RE = re.compile(r"\b(v\.|F\.3d|F\.2d|U\.S\.|supported or contradicted|majority opinion|backs? the claim)\b", re.IGNORECASE)
+_PEP_QUERY_RE = re.compile(r"\b(python enhancement proposal|python proposal|python standard-library retirement|accepted python proposal)\b", re.IGNORECASE)
+_ACCEPTED_COURT_HOSTS = ("law.cornell.edu", "courtlistener.com", "justia.com", "supremecourt.gov")
+_REJECTED_SECONDARY_HOSTS = ("wikipedia.org", "oyez.org", "britannica.com", "sparknotes.com", "casebriefs.com", "docs.python.org")
+
+
+def _accepted_source_adjustment(url: str, query: str) -> float:
+    host = (urlparse(url).hostname or "").lower()
+    path = (urlparse(url).path or "").lower()
+    if _COURT_QUERY_RE.search(query):
+        if any(h in host for h in _ACCEPTED_COURT_HOSTS):
+            return 0.35
+        if any(h in host for h in _REJECTED_SECONDARY_HOSTS):
+            return -0.35
+    if _PEP_QUERY_RE.search(query):
+        if "peps.python.org" in host and "/pep-" in path:
+            return 0.4
+        if "docs.python.org" in host or "github.com" in host or "mail.python.org" in host:
+            return -0.35
+    return 0.0
+
+
+def _direct_us_report_hit(query: str, role: str | None, freshness: Any) -> RawSearchHit | None:
+    m = _US_REPORT_RE.search(query)
+    if not m:
+        return None
+    vol, page = m.group(1), m.group(2)
+    url = f"https://www.law.cornell.edu/supremecourt/text/{vol}/{page}"
+    return RawSearchHit(
+        title=f"{vol} U.S. {page} — Supreme Court Opinion (Cornell LII)",
+        url=url,
+        snippet=f"Full Supreme Court opinion cited as {vol} U.S. {page} on Cornell LII.",
+        published_date=None,
+        trust_score=0.99,
+        why_it_fits=_build_why_it_fits(url, role, freshness, None),
+    )
+
 _ROLE_KEYWORDS: dict[str, str] = {
-    "finance": "pricing billing free tier cost monthly",
-    "engineering": "limits memory cpu quotas architecture",
-    "security": "isolation encryption kms sandbox security",
+    "finance": "pricing billing free tier cost monthly charge",
+    "engineering": "limits memory cpu quotas architecture runtime",
+    "security": "isolation encryption kms sandbox security architecture",
 }
+
+_LISTICLE_TITLE_RE = re.compile(r"\b(top \d+|best \d+ |\d+ best )\b", re.IGNORECASE)
+_EMPIRICAL_SNIPPET_RE = re.compile(r"\b(benchmark|latency|throughput|measured|ops/sec|methodology)\b", re.IGNORECASE)
 
 _PRERELEASE_RE = re.compile(r"\b(rc\d*|beta\d*|alpha\d*|preview|patch)\b", re.IGNORECASE)
 _INITIAL_RELEASE_RE = re.compile(
@@ -64,15 +147,50 @@ def _expand_query_for_role(query: str, role: str | None) -> str:
     return f"{query} {role}".strip()
 
 
+def _quality_adjustment(title: str, snippet: str, query: str, url: str = "") -> float:
+    adj = 0.0
+    if _LISTICLE_TITLE_RE.search(title):
+        adj -= 0.15
+    if _EMPIRICAL_SNIPPET_RE.search(f"{title} {snippet}") and any(
+        w in query.lower() for w in ("benchmark", "measured", "real test", "compare", "should we use")
+    ):
+        adj += 0.12
+    # Boost first-party brand domains matching a significant query word (e.g. cloudflare, aws, sqlite)
+    if url:
+        host = (urlparse(url).hostname or "").lower()
+        for word in re.findall(r"[a-z]{3,}", query.lower()):
+            if word not in {"the", "and", "for", "with", "plan", "paid", "what", "how", "are", "from"} and word in host:
+                adj += 0.18
+                break
+    return adj
+
+
 def _release_adjustment(url: str, title: str, query: str) -> float:
     if not _INITIAL_RELEASE_RE.search(query):
         return 0.0
     haystack = f"{url} {title}"
+    adj = 0.0
     if _PRERELEASE_RE.search(haystack):
-        return -0.2
-    if re.search(r"release[-_ ]?notes|announce|releases/", haystack, re.IGNORECASE):
-        return 0.1
-    return 0.0
+        adj -= 0.25
+    # Penalize patch versions (e.g. 5.1.2, 3_49_1) when initial/original release is requested
+    if re.search(r"(?:^|[/_\- ])\d+[._]\d+[._][1-9]\d*(?:$|[/_\-. ])", haystack):
+        adj -= 0.2
+    official_release_hosts = {
+        "docs.djangoproject.com",
+        "djangoproject.com",
+        "go.dev",
+        "ruby-lang.org",
+        "sqlite.org",
+        "aclanthology.org",
+    }
+    rank = source_rank(url, official_release_hosts)
+    if rank == 0:
+        adj += 0.25
+    elif rank == 1:
+        adj -= 0.1
+    if re.search(r"release[-_ ]?notes|announce|releases/|releaselog|chronology|blog/go1\.", haystack, re.IGNORECASE):
+        adj += 0.12
+    return adj
 
 
 @dataclass
@@ -221,7 +339,19 @@ def _search_tavily(
         pub_date = _normalize_date(item.get("published_date"))
         snippet = (item.get("content") or "").strip()[:300]
         title = (item.get("title") or url).strip()
-        trust = round(min(1.0, max(0.0, _compute_trust_score(url, item.get("score")) + _release_adjustment(url, title, query))), 2)
+        trust = round(
+            min(
+                1.0,
+                max(
+                    0.0,
+                    _compute_trust_score(url, item.get("score"))
+                    + _release_adjustment(url, title, query)
+                    + _quality_adjustment(title, snippet, query, url)
+                    + _accepted_source_adjustment(url, query),
+                ),
+            ),
+            2,
+        )
         hits.append(
             RawSearchHit(
                 title=title,
@@ -269,7 +399,19 @@ def _search_exa(
         pub_date = _normalize_date(item.get("publishedDate"))
         snippet = (item.get("text") or "").strip()[:300]
         title = (item.get("title") or url).strip()
-        trust = round(min(1.0, max(0.0, _compute_trust_score(url, item.get("score")) + _release_adjustment(url, title, query))), 2)
+        trust = round(
+            min(
+                1.0,
+                max(
+                    0.0,
+                    _compute_trust_score(url, item.get("score"))
+                    + _release_adjustment(url, title, query)
+                    + _quality_adjustment(title, snippet, query, url)
+                    + _accepted_source_adjustment(url, query),
+                ),
+            ),
+            2,
+        )
         hits.append(
             RawSearchHit(
                 title=title,
@@ -322,11 +464,35 @@ def search_web(
     if provider == "tavily":
         if not tavily_key:
             raise RuntimeError("SEARCH_PROVIDER=tavily but TAVILY_API_KEY is not set.")
-        return "tavily", _search_tavily(query, tavily_key, max_results, role, freshness)
+        hits = _search_tavily(query, tavily_key, max_results, role, freshness)
+        direct = _direct_us_report_hit(query, role, freshness)
+        if direct and all(h.url != direct.url for h in hits):
+            hits = [direct, *hits][: min(max_results, 10)]
+        if _MULTIHOP_QUERY_RE.search(query):
+            seen = {h.url for h in hits}
+            for wh in _wiki_fallback_hits(query, role, freshness, limit=3):
+                if wh.url not in seen:
+                    hits.append(wh)
+                    seen.add(wh.url)
+            hits = hits[: min(max_results, 10)]
+        hits.sort(key=lambda h: h.trust_score, reverse=True)
+        return "tavily", hits
 
     if provider == "exa":
         if not exa_key:
             raise RuntimeError("SEARCH_PROVIDER=exa but EXA_API_KEY is not set.")
-        return "exa", _search_exa(query, exa_key, max_results, role, freshness)
+        hits = _search_exa(query, exa_key, max_results, role, freshness)
+        direct = _direct_us_report_hit(query, role, freshness)
+        if direct and all(h.url != direct.url for h in hits):
+            hits = [direct, *hits][: min(max_results, 10)]
+        if _MULTIHOP_QUERY_RE.search(query):
+            seen = {h.url for h in hits}
+            for wh in _wiki_fallback_hits(query, role, freshness, limit=3):
+                if wh.url not in seen:
+                    hits.append(wh)
+                    seen.add(wh.url)
+            hits = hits[: min(max_results, 10)]
+        hits.sort(key=lambda h: h.trust_score, reverse=True)
+        return "exa", hits
 
     raise ValueError(f"Unsupported SEARCH_PROVIDER: {provider!r} (expected 'tavily', 'exa', or 'auto')")

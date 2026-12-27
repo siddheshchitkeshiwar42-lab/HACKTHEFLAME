@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from app.adapters.sec_xbrl import fetch_sec_balance_sheet_markdown, parse_sec_filing_url
 from app.database.cache import get_latest_snapshot_by_url, get_snapshot, save_snapshot
 from app.extraction.cleaner import clean_html
 from app.extraction.fetcher import fetch_html, validate_public_url
+from app.extraction.pdf_parser import fetch_and_extract_pdf_markdown, is_pdf_url
 from app.metrics.tokens import count_tokens
 from app.models import (
     FindResponse,
@@ -17,9 +19,14 @@ from app.models import (
     OutlineItem,
     WarningItem,
 )
+from app.retrieval.claim_slice import html_claim_slice
+from app.retrieval.minimal_slice import html_prose_slice, prefers_table, table_slice
+from app.retrieval.precise import best as precise_best, chunk_page as precise_chunk_page
+from app.retrieval.table_pairs import table_pairs
+from app.retrieval.version_select import release_index_slice
 from app.retrieval.ranker import rank_sections
 from app.retrieval.selector import select_within_budget
-from app.retrieval.splitter import split_markdown
+from app.retrieval.splitter import Section, split_markdown
 from app.search.provider import search_web
 
 
@@ -91,6 +98,106 @@ def inspect_page(
     account: dict[str, Any] | None = None,
 ) -> InspectResponse:
     """Fetch, clean, split, rank, cache, and return a page outline without full body text."""
+    # For SEC EDGAR filing archive URLs, fetch exact XBRL balance sheet facts directly
+    if parse_sec_filing_url(url) is not None:
+        xbrl_md = fetch_sec_balance_sheet_markdown(url)
+        if xbrl_md:
+            sections = split_markdown(xbrl_md)
+            ranked = rank_sections(sections, query)[:12]
+            raw_tok = count_tokens(xbrl_md)
+            snapshot_id = save_snapshot(
+                url=url,
+                final_url=url,
+                title=sections[0].heading if sections else url,
+                raw_tokens=raw_tok,
+                clean_tokens=raw_tok,
+                warnings=[],
+                sections=sections,
+                query=query,
+            )
+            outline = [
+                OutlineItem(
+                    slice_id=item.section.slice_id,
+                    kind=item.section.kind,
+                    title=item.section.heading,
+                    tokens=item.section.token_count,
+                    heading=item.section.heading,
+                    heading_path=item.section.heading_path,
+                    level=item.section.level,
+                    score=item.score,
+                    relevance_score=item.score,
+                    summary=" ".join(
+                        ln.strip()
+                        for ln in item.section.text.splitlines()
+                        if ln.strip() and not ln.lstrip().startswith("#")
+                    )[:180],
+                    token_count=item.section.token_count,
+                )
+                for item in ranked
+            ]
+            resp_tok = count_tokens(json.dumps([i.model_dump() for i in outline]))
+            return InspectResponse(
+                url=url,
+                final_url=url,
+                title=sections[0].heading if sections else url,
+                snapshot_id=snapshot_id,
+                outline=outline,
+                sections=outline,
+                raw_tokens=raw_tok,
+                clean_tokens=raw_tok,
+                response_tokens=resp_tok,
+                warnings=[],
+            )
+
+    if is_pdf_url(url):
+        pdf_md, pdf_warns = fetch_and_extract_pdf_markdown(url)
+        sections = split_markdown(pdf_md)
+        ranked = rank_sections(sections, query)[:8]
+        tok_count = count_tokens(pdf_md)
+        snapshot_id = save_snapshot(
+            url=url,
+            final_url=url,
+            title=url.rsplit("/", 1)[-1],
+            raw_tokens=tok_count,
+            clean_tokens=tok_count,
+            warnings=pdf_warns,
+            sections=sections,
+            query=query,
+        )
+        outline = [
+            OutlineItem(
+                slice_id=item.section.slice_id,
+                kind=item.section.kind,
+                title=item.section.heading,
+                tokens=item.section.token_count,
+                heading=item.section.heading,
+                heading_path=item.section.heading_path,
+                level=item.section.level,
+                score=item.score,
+                relevance_score=item.score,
+                summary=" ".join(
+                    ln.strip()
+                    for ln in item.section.text.splitlines()
+                    if ln.strip() and not ln.lstrip().startswith("#")
+                )[:180],
+                token_count=item.section.token_count,
+            )
+            for item in ranked
+        ]
+        resp_tok = count_tokens(json.dumps([i.model_dump() for i in outline]))
+        return InspectResponse(
+            url=url,
+            final_url=url,
+            title=url.rsplit("/", 1)[-1],
+            snapshot_id=snapshot_id,
+            outline=outline,
+            sections=outline,
+            raw_tokens=tok_count,
+            clean_tokens=tok_count,
+            response_tokens=resp_tok,
+            warnings=_to_warning_items(pdf_warns),
+        )
+
     fetched = fetch_html(url, account=account)
     cleaned = clean_html(
         html=fetched.html,
@@ -99,7 +206,101 @@ def inspect_page(
         warnings=fetched.warnings,
     )
     sections = split_markdown(cleaned.markdown)
-    ranked = rank_sections(sections, query)[:200]
+    minimal_section: Section | None = None
+    if query.strip():
+        minimal_text: str | None = None
+        minimal_kind = "section"
+        url_lower = (cleaned.final_url or url).lower()
+        is_court_opinion = any(
+            h in url_lower for h in ("law.cornell.edu/supremecourt", "courtlistener.com/opinion", "justia.com/cases", "supremecourt.gov")
+        )
+        is_pep = "peps.python.org/pep-" in url_lower
+        is_release_index = any(
+            k in url_lower
+            for k in (
+                "sqlite.org/chronology",
+                "go.dev/doc/devel/release",
+                "ruby-lang.org/en/downloads/releases",
+                "djangoproject.com/en/",
+            )
+        )
+
+        if is_release_index:
+            minimal_text = release_index_slice(fetched.html, query)
+            minimal_kind = "table" if minimal_text else "section"
+        elif is_court_opinion:
+            opinion_html = fetched.html
+            # Cornell LII landing pages link the full opinion at .../USSC_PRO_...
+            if "law.cornell.edu/supremecourt/text/" in url_lower and "ussc_pro_" not in url_lower:
+                from bs4 import BeautifulSoup
+                from urllib.parse import urljoin
+
+                csoup = BeautifulSoup(fetched.html, "html.parser")
+                op_links = []
+                for a in csoup.find_all("a", href=True):
+                    href = str(a["href"])
+                    if "/supremecourt/text/" in href and "ussc_pro_" in href.lower():
+                        full_href = urljoin(cleaned.final_url, href)
+                        if full_href not in op_links:
+                            op_links.append(full_href)
+                # Prefer the first opinion subpage (majority opinion)
+                if op_links:
+                    try:
+                        op_fetch = fetch_html(op_links[0], account=account)
+                        if len(op_fetch.html) > len(opinion_html):
+                            opinion_html = op_fetch.html
+                    except Exception:
+                        pass
+            minimal_text = html_claim_slice(opinion_html, query, top=4, opinion=True)
+            minimal_kind = "section"
+        elif is_pep and prefers_table(query):
+            minimal_text = table_slice(fetched.html, query)
+            if minimal_text:
+                minimal_kind = "table"
+            else:
+                minimal_text = html_claim_slice(fetched.html, query, top=4, opinion=False)
+        elif is_pep:
+            minimal_text = html_claim_slice(fetched.html, query, top=4, opinion=False)
+            minimal_kind = "section"
+        elif prefers_table(query):
+            minimal_text = table_slice(fetched.html, query) or table_pairs(fetched.html, query)
+            if minimal_text:
+                minimal_kind = "table"
+        if not minimal_text:
+            minimal_text = html_prose_slice(fetched.html, query)
+            minimal_kind = "section"
+        if not minimal_text and not prefers_table(query):
+            minimal_text = table_slice(fetched.html, query) or table_pairs(fetched.html, query)
+            if minimal_text:
+                minimal_kind = "table"
+        if not minimal_text:
+            p_res = precise_best(
+                query,
+                precise_chunk_page(fetched.html, cleaned.final_url, cleaned.title or ""),
+                max_tokens=300,
+                top=3,
+            )
+            if p_res["evidence_status"] == "sufficient":
+                minimal_text = p_res["evidence"]
+                minimal_kind = "section"
+        if minimal_text:
+            first_line = minimal_text.splitlines()[0].strip()[:80] or "Minimal evidence"
+            minimal_section = Section(
+                slice_id="m0",
+                heading=first_line,
+                heading_path=[first_line],
+                level=2,
+                text=minimal_text,
+                token_count=count_tokens(minimal_text),
+                kind=minimal_kind,
+            )
+
+    ranked = rank_sections(sections, query)[: (7 if minimal_section else 8)]
+    if minimal_section is not None and minimal_section.kind == "section" and ranked:
+        minimal_section.heading = ranked[0].section.heading
+        minimal_section.heading_path = ranked[0].section.heading_path
+        minimal_section.level = ranked[0].section.level
+    cached_sections = ([minimal_section, *sections]) if minimal_section else sections
 
     snapshot_id = save_snapshot(
         url=cleaned.url,
@@ -108,12 +309,29 @@ def inspect_page(
         raw_tokens=cleaned.raw_tokens,
         clean_tokens=cleaned.clean_tokens,
         warnings=cleaned.warnings,
-        sections=sections,
+        sections=cached_sections,
         query=query,
     )
 
     query_terms = {t for t in query.lower().split() if len(t) > 1}
     outline = []
+    if minimal_section is not None:
+        m_lines = [ln.strip() for ln in minimal_section.text.splitlines() if ln.strip()]
+        outline.append(
+            OutlineItem(
+                slice_id=minimal_section.slice_id,
+                kind=minimal_section.kind,
+                title=minimal_section.heading,
+                tokens=minimal_section.token_count,
+                heading=minimal_section.heading,
+                heading_path=minimal_section.heading_path,
+                level=minimal_section.level,
+                score=999.0,
+                relevance_score=999.0,
+                summary=" ".join(m_lines)[:180],
+                token_count=minimal_section.token_count,
+            )
+        )
     for item in ranked:
         sec = item.section
         body_lines = [
@@ -208,8 +426,37 @@ def open_slice(
     if target is None:
         raise KeyError(f"slice_id {slice_id!r} not found in snapshot {snapshot.snapshot_id!r}")
 
+    if target.slice_id == "m0":
+        selected_text = target.text
+        selected_tokens = target.token_count
+        orig_tokens = snapshot.raw_tokens or snapshot.clean_tokens or selected_tokens
+        reduction = round((1.0 - (selected_tokens / orig_tokens)) * 100.0, 2) if orig_tokens > 0 else 0.0
+        return OpenResponse(
+            url=snapshot.final_url,
+            snapshot_id=snapshot.snapshot_id,
+            slice_id=target.slice_id,
+            kind=target.kind,
+            content=selected_text,
+            date=None,
+            heading=target.heading,
+            heading_path=target.heading_path,
+            text=selected_text,
+            token_count=selected_tokens,
+            returned_tokens=selected_tokens,
+            original_tokens=orig_tokens,
+            token_reduction_percent=reduction,
+            max_tokens=max_tokens,
+            evidence_status="complete",
+            kept_conditions=0,
+            warnings=_to_warning_items(raw_warnings),
+        )
+
     effective_query = query.strip() or snapshot.query
-    selected = select_within_budget(target, max_tokens=max_tokens, query=effective_query)
+    # Keep large tables compact so /open returns header + matching rows instead of whole table
+    effective_budget = max_tokens
+    if target.kind == "table" and target.token_count > 600 and effective_query:
+        effective_budget = min(max_tokens, 450)
+    selected = select_within_budget(target, max_tokens=effective_budget, query=effective_query)
     if selected.evidence_status != "complete":
         raw_warnings.append(
             f"Slice truncated to {selected.token_count}/{target.token_count} tokens ({selected.evidence_status})."

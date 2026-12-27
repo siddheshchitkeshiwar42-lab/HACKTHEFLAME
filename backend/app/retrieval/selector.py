@@ -10,7 +10,9 @@ from app.retrieval.splitter import Section
 
 _WORD_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*|[a-z0-9]+")
 _SPLIT_PART_RE = re.compile(r"[a-z0-9]+")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])")
+_SENTENCE_SPLIT_RE = re.compile(
+    r"(?<!\bU\.S)(?<!\bF\.3d)(?<!\bF\.2d)(?<!\bInc)(?<!\bCorp)(?<!\bLtd)(?<!\bCo)(?<!\bMr)(?<!\bMrs)(?<!\bDr)(?<!\bNo)(?<!\bv)(?<!\be\.g)(?<!\bi\.e)(?<=[.!?])\s+(?=[A-Z0-9\"'(])"
+)
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
 _CONDITION_RE = re.compile(
     r"\b("
@@ -126,10 +128,19 @@ def _trim_prose_by_sentences(block: str, remaining_tokens: int, query_terms: set
 
     picked: set[int] = set()
     used = 0
-    for i, _score, _sent, tok in sorted(scored_sents, key=lambda item: (-item[1], item[0])):
+    top_idx = sorted(scored_sents, key=lambda item: (-item[1], item[0]))
+    for i, _score, _sent, tok in top_idx:
         if used + tok + 1 <= remaining_tokens:
             picked.add(i)
             used += tok + 1
+            # Keep +/-1 neighboring sentence around the top deciding sentence when room permits
+            if i == top_idx[0][0]:
+                for neighbor in (i - 1, i + 1):
+                    if 0 <= neighbor < len(sentences) and neighbor not in picked:
+                        ntok = count_tokens(sentences[neighbor])
+                        if used + ntok + 1 <= remaining_tokens:
+                            picked.add(neighbor)
+                            used += ntok + 1
 
     if not picked:
         return ""
