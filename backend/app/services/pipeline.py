@@ -22,6 +22,7 @@ from app.models import (
 )
 from app.retrieval.claim_slice import html_claim_slice
 from app.retrieval.minimal_slice import html_prose_slice, prefers_table, table_slice
+from app.retrieval.multihop import find_multihop_hits, is_multihop_query, slot_query_for_page
 from app.retrieval.precise import best as precise_best, chunk_page as precise_chunk_page
 from app.retrieval.table_pairs import table_pairs
 from app.retrieval.version_select import release_index_slice
@@ -79,6 +80,29 @@ def find_pages(
         )
         for h in hits[:10]
     ]
+    if not source and not account and is_multihop_query(query):
+        try:
+            mh_hits = find_multihop_hits(query, max_slots=3)
+        except Exception:
+            mh_hits = []
+        if mh_hits:
+            mh_items = [
+                FindResultItem(
+                    url=m.url,
+                    title=m.title,
+                    date=None,
+                    trust=0.95,
+                    why=m.why[:300],
+                    snippet=m.snippet,
+                    published_date=None,
+                    source_date=None,
+                    trust_score=0.95,
+                    why_it_fits=m.why[:300],
+                )
+                for m in mh_hits
+            ]
+            seen_urls = {item.url for item in mh_items}
+            results = [*mh_items, *[r for r in results if r.url not in seen_urls]][:10]
     warnings: list[WarningItem] = []
     if not results:
         warnings.append(WarningItem(code="not_found", detail="Search provider returned 0 results for this query."))
@@ -217,8 +241,9 @@ def inspect_page(
         warnings=fetched.warnings,
     )
     sections = split_markdown(cleaned.markdown)
+    effective_query = slot_query_for_page(query, cleaned.title, cleaned.final_url or url)
     minimal_section: Section | None = None
-    if query.strip():
+    if effective_query.strip():
         minimal_text: str | None = None
         minimal_kind = "section"
         url_lower = (cleaned.final_url or url).lower()
@@ -237,7 +262,7 @@ def inspect_page(
         )
 
         if is_release_index:
-            minimal_text = release_index_slice(fetched.html, query)
+            minimal_text = release_index_slice(fetched.html, effective_query)
             minimal_kind = "table" if minimal_text else "section"
         elif is_court_opinion:
             opinion_html = fetched.html
@@ -262,31 +287,31 @@ def inspect_page(
                             opinion_html = op_fetch.html
                     except Exception:
                         pass
-            minimal_text = html_claim_slice(opinion_html, query, top=4, opinion=True)
+            minimal_text = html_claim_slice(opinion_html, effective_query, top=4, opinion=True)
             minimal_kind = "section"
-        elif is_pep and prefers_table(query):
-            minimal_text = table_slice(fetched.html, query)
+        elif is_pep and prefers_table(effective_query):
+            minimal_text = table_slice(fetched.html, effective_query)
             if minimal_text:
                 minimal_kind = "table"
             else:
-                minimal_text = html_claim_slice(fetched.html, query, top=4, opinion=False)
+                minimal_text = html_claim_slice(fetched.html, effective_query, top=4, opinion=False)
         elif is_pep:
-            minimal_text = html_claim_slice(fetched.html, query, top=4, opinion=False)
+            minimal_text = html_claim_slice(fetched.html, effective_query, top=4, opinion=False)
             minimal_kind = "section"
-        elif prefers_table(query):
-            minimal_text = table_slice(fetched.html, query) or table_pairs(fetched.html, query)
+        elif prefers_table(effective_query):
+            minimal_text = table_slice(fetched.html, effective_query) or table_pairs(fetched.html, effective_query)
             if minimal_text:
                 minimal_kind = "table"
         if not minimal_text:
-            minimal_text = html_prose_slice(fetched.html, query)
+            minimal_text = html_prose_slice(fetched.html, effective_query)
             minimal_kind = "section"
-        if not minimal_text and not prefers_table(query):
-            minimal_text = table_slice(fetched.html, query) or table_pairs(fetched.html, query)
+        if not minimal_text and not prefers_table(effective_query):
+            minimal_text = table_slice(fetched.html, effective_query) or table_pairs(fetched.html, effective_query)
             if minimal_text:
                 minimal_kind = "table"
         if not minimal_text:
             p_res = precise_best(
-                query,
+                effective_query,
                 precise_chunk_page(fetched.html, cleaned.final_url, cleaned.title or ""),
                 max_tokens=300,
                 top=3,
@@ -306,7 +331,7 @@ def inspect_page(
                 kind=minimal_kind,
             )
 
-    ranked = rank_sections(sections, query)[: (7 if minimal_section else 8)]
+    ranked = rank_sections(sections, effective_query)[: (7 if minimal_section else 8)]
     if minimal_section is not None and minimal_section.kind == "section" and ranked:
         minimal_section.heading = ranked[0].section.heading
         minimal_section.heading_path = ranked[0].section.heading_path
@@ -321,10 +346,10 @@ def inspect_page(
         clean_tokens=cleaned.clean_tokens,
         warnings=cleaned.warnings,
         sections=cached_sections,
-        query=query,
+        query=effective_query,
     )
 
-    query_terms = {t for t in query.lower().split() if len(t) > 1}
+    query_terms = {t for t in effective_query.lower().split() if len(t) > 1}
     outline = []
     if minimal_section is not None:
         m_lines = [ln.strip() for ln in minimal_section.text.splitlines() if ln.strip()]
