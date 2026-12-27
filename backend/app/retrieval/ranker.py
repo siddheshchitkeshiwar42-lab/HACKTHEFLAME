@@ -9,7 +9,8 @@ from rank_bm25 import BM25Okapi
 
 from app.retrieval.splitter import Section
 
-_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+_TOKEN_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*|[a-z0-9]+")
+_SUBTOKEN_RE = re.compile(r"[a-z0-9]+")
 _HEADING_BOOST = 3
 
 
@@ -20,7 +21,16 @@ class RankedSection:
 
 
 def _tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
+    lower = text.lower()
+    tokens = _TOKEN_RE.findall(lower)
+    extras = [
+        part
+        for tok in tokens
+        if any(sep in tok for sep in ("-", ".", "_"))
+        for part in _SUBTOKEN_RE.findall(tok)
+        if part != tok
+    ]
+    return tokens + extras
 
 
 def rank_sections(sections: list[Section], query: str) -> list[RankedSection]:

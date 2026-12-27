@@ -45,7 +45,7 @@ def test_excessive_redirects_raise_value_error(monkeypatch) -> None:
         fetch_html("https://example.com/loop")
 
 
-def test_oversized_content_length_raises_value_error(monkeypatch) -> None:
+def test_oversized_content_length_warns_and_truncates(monkeypatch) -> None:
     monkeypatch.setattr("app.extraction.fetcher.validate_public_url", lambda url: url)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -57,5 +57,5 @@ def test_oversized_content_length_raises_value_error(monkeypatch) -> None:
 
     monkeypatch.setattr("app.extraction.fetcher.httpx.Client", _mock_client_factory(handler))
 
-    with pytest.raises(ValueError, match="Response too large"):
-        fetch_html("https://example.com/huge")
+    res = fetch_html("https://example.com/huge")
+    assert any("Large response" in w for w in res.warnings)

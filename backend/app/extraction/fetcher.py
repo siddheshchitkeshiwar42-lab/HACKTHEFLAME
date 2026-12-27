@@ -1,18 +1,23 @@
-"""Safe HTTP/HTTPS page fetcher with SSRF, redirect, size, and timeout guards."""
+"""Safe HTTP/HTTPS page fetcher with SSRF, redirect, retry, size, and timeout guards."""
 
 from __future__ import annotations
 
 import ipaddress
+import os
 import socket
+import time
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlparse
 
 import httpx
 
 MAX_REDIRECTS = 5
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024  # 2 MB
-REQUEST_TIMEOUT_S = 10.0
-USER_AGENT = "AgentSeek/0.1 (+https://github.com/HackTheFlame/AgentSeek)"
+MAX_RESPONSE_BYTES = 15 * 1024 * 1024  # 15 MB (handles large 10-K filings)
+REQUEST_TIMEOUT_S = 20.0
+USER_AGENT = os.getenv(
+    "AGENTSEEK_USER_AGENT",
+    "AgentSeek/1.0 (siddheshchitkeshiwar42@gmail.com)",
+)
 
 
 @dataclass
@@ -68,14 +73,16 @@ def validate_public_url(url: str) -> str:
 
 
 def fetch_html(url: str, account: dict[str, str] | None = None) -> FetchResult:
-    """Fetch HTML safely with redirect validation, size limit, and timeout."""
+    """Fetch HTML safely with redirect validation, retry, size limit, and timeout."""
     warnings: list[str] = []
     current_url = validate_public_url(url)
     origin_host = (urlparse(current_url).hostname or "").lower()
 
     base_headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+        "User-Agent": os.getenv("AGENTSEEK_USER_AGENT", USER_AGENT),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Accept-Encoding": "gzip, deflate",
     }
 
     with httpx.Client(
@@ -89,48 +96,75 @@ def fetch_html(url: str, account: dict[str, str] | None = None) -> FetchResult:
             if account and account.get("cookie") and current_host == origin_host:
                 req_headers["Cookie"] = str(account["cookie"])
 
-            with client.stream("GET", current_url, headers=req_headers) as response:
-                if response.is_redirect:
-                    location = response.headers.get("location")
-                    if not location:
-                        raise ValueError("Redirect response missing Location header")
-                    next_url = urljoin(current_url, location)
-                    current_url = validate_public_url(next_url)
-                    continue
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    with client.stream("GET", current_url, headers=req_headers) as response:
+                        if response.status_code in {429, 503} and attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        if response.is_redirect:
+                            location = response.headers.get("location")
+                            if not location:
+                                raise ValueError("Redirect response missing Location header")
+                            next_url = urljoin(current_url, location)
+                            current_url = validate_public_url(next_url)
+                            last_exc = None
+                            break
 
-                response.raise_for_status()
+                        if response.status_code in {401, 403}:
+                            return FetchResult(
+                                url=url,
+                                final_url=current_url,
+                                html="",
+                                status_code=response.status_code,
+                                content_type=response.headers.get("content-type", "").lower(),
+                                warnings=[],
+                            )
 
-                content_type = response.headers.get("content-type", "").lower()
-                if (
-                    content_type
-                    and "html" not in content_type
-                    and "xml" not in content_type
-                    and "text/plain" not in content_type
-                ):
-                    warnings.append(f"Unexpected content-type: {content_type}")
+                        response.raise_for_status()
 
-                content_length = response.headers.get("content-length")
-                if content_length and content_length.isdigit() and int(content_length) > MAX_RESPONSE_BYTES:
-                    raise ValueError(f"Response too large ({content_length} bytes > {MAX_RESPONSE_BYTES} limit)")
+                        content_type = response.headers.get("content-type", "").lower()
+                        if (
+                            content_type
+                            and "html" not in content_type
+                            and "xml" not in content_type
+                            and "text/plain" not in content_type
+                        ):
+                            warnings.append(f"Unexpected content-type: {content_type}")
 
-                chunks: list[bytes] = []
-                total_bytes = 0
-                for chunk in response.iter_bytes():
-                    total_bytes += len(chunk)
-                    if total_bytes > MAX_RESPONSE_BYTES:
-                        warnings.append(f"Response truncated at {MAX_RESPONSE_BYTES} bytes")
-                        break
-                    chunks.append(chunk)
+                        content_length = response.headers.get("content-length")
+                        if content_length and content_length.isdigit() and int(content_length) > MAX_RESPONSE_BYTES:
+                            warnings.append(
+                                f"Large response ({content_length} bytes); truncating at {MAX_RESPONSE_BYTES} bytes"
+                            )
 
-                encoding = response.encoding or "utf-8"
-                html = b"".join(chunks).decode(encoding, errors="replace")
-                return FetchResult(
-                    url=url,
-                    final_url=current_url,
-                    html=html,
-                    status_code=response.status_code,
-                    content_type=content_type,
-                    warnings=warnings,
-                )
+                        chunks: list[bytes] = []
+                        total_bytes = 0
+                        for chunk in response.iter_bytes():
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_RESPONSE_BYTES:
+                                warnings.append(f"Response truncated at {MAX_RESPONSE_BYTES} bytes")
+                                break
+                            chunks.append(chunk)
+
+                        encoding = response.encoding or "utf-8"
+                        html = b"".join(chunks).decode(encoding, errors="replace")
+                        return FetchResult(
+                            url=url,
+                            final_url=current_url,
+                            html=html,
+                            status_code=response.status_code,
+                            content_type=content_type,
+                            warnings=warnings,
+                        )
+                except httpx.TimeoutException as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        time.sleep(0.3)
+                        continue
+                    raise
+            if last_exc is not None:
+                raise last_exc
 
     raise ValueError(f"Exceeded maximum redirects ({MAX_REDIRECTS})")

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+
 import httpx
 from fastapi import APIRouter, HTTPException
 
 from app.models import InspectRequest, InspectResponse
 from app.services.pipeline import inspect_page
 
+logger = logging.getLogger("agentseek")
 router = APIRouter(tags=["inspect"])
 
 
@@ -17,6 +20,7 @@ def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
     try:
         return inspect_page(url=payload.url, query=payload.query, account=payload.account)
     except ValueError as exc:
+        logger.warning("POST /inspect 400 for %s: %s", payload.url, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
         raise HTTPException(

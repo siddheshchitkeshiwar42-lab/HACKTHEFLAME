@@ -1,4 +1,4 @@
-"""SQLite snapshot cache for inspect() and open()."""
+"""SQLite snapshot cache with fetched_at and source_date for inspect() and open()."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from pathlib import Path
 from app.retrieval.splitter import Section
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[2] / "agentseek_cache.db"
+DEFAULT_CACHE_MAX_AGE_S = 3600
 
 
 @dataclass
@@ -26,11 +27,21 @@ class CachedSnapshot:
     warnings: list[str]
     sections: list[Section]
     created_at: str
+    fetched_at: str
+    source_date: str | None = None
+    query: str = ""
 
 
 def _get_db_path() -> Path:
     env_path = os.getenv("AGENTSEEK_DB_PATH")
     return Path(env_path) if env_path else DEFAULT_DB_PATH
+
+
+def get_cache_max_age_seconds() -> int:
+    raw = os.getenv("AGENTSEEK_CACHE_MAX_AGE_SECONDS", "")
+    if raw.isdigit():
+        return int(raw)
+    return DEFAULT_CACHE_MAX_AGE_S
 
 
 def _connect() -> sqlite3.Connection:
@@ -49,10 +60,20 @@ def _connect() -> sqlite3.Connection:
             clean_tokens INTEGER NOT NULL,
             warnings_json TEXT NOT NULL,
             sections_json TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            fetched_at TEXT NOT NULL,
+            source_date TEXT,
+            query TEXT NOT NULL DEFAULT ''
         )
         """
     )
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(snapshots)").fetchall()}
+    if "fetched_at" not in cols:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN fetched_at TEXT")
+    if "source_date" not in cols:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN source_date TEXT")
+    if "query" not in cols:
+        conn.execute("ALTER TABLE snapshots ADD COLUMN query TEXT NOT NULL DEFAULT ''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snapshots_url ON snapshots(url, created_at DESC)")
     conn.commit()
     return conn
@@ -66,10 +87,14 @@ def save_snapshot(
     clean_tokens: int,
     warnings: list[str],
     sections: list[Section],
+    source_date: str | None = None,
+    fetched_at: str | None = None,
+    query: str = "",
 ) -> str:
     """Persist a parsed page snapshot and return its snapshot_id."""
     snapshot_id = uuid.uuid4().hex[:12]
-    created_at = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    fetched_iso = fetched_at or now_iso
     sections_payload = [
         {
             "slice_id": s.slice_id,
@@ -78,6 +103,7 @@ def save_snapshot(
             "level": s.level,
             "text": s.text,
             "token_count": s.token_count,
+            "kind": s.kind,
         }
         for s in sections
     ]
@@ -87,8 +113,8 @@ def save_snapshot(
             """
             INSERT INTO snapshots (
                 snapshot_id, url, final_url, title, raw_tokens, clean_tokens,
-                warnings_json, sections_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                warnings_json, sections_json, created_at, fetched_at, source_date, query
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 snapshot_id,
@@ -99,7 +125,10 @@ def save_snapshot(
                 clean_tokens,
                 json.dumps(warnings),
                 json.dumps(sections_payload),
-                created_at,
+                now_iso,
+                fetched_iso,
+                source_date,
+                query or "",
             ),
         )
         conn.commit()
@@ -108,7 +137,13 @@ def save_snapshot(
 
 
 def _row_to_snapshot(row: sqlite3.Row) -> CachedSnapshot:
-    sections = [Section(**item) for item in json.loads(row["sections_json"])]
+    valid_fields = {"slice_id", "heading", "heading_path", "level", "text", "token_count", "kind"}
+    sections = [
+        Section(**{k: v for k, v in item.items() if k in valid_fields})
+        for item in json.loads(row["sections_json"])
+    ]
+    fetched_at = row["fetched_at"] or row["created_at"]
+    row_keys = row.keys()
     return CachedSnapshot(
         snapshot_id=row["snapshot_id"],
         url=row["url"],
@@ -119,7 +154,23 @@ def _row_to_snapshot(row: sqlite3.Row) -> CachedSnapshot:
         warnings=json.loads(row["warnings_json"]),
         sections=sections,
         created_at=row["created_at"],
+        fetched_at=fetched_at,
+        source_date=row["source_date"],
+        query=row["query"] if "query" in row_keys else "",
     )
+
+
+def is_snapshot_expired(snapshot: CachedSnapshot, max_age_seconds: int | None = None) -> bool:
+    """Return True if snapshot.fetched_at is older than max_age_seconds."""
+    limit = get_cache_max_age_seconds() if max_age_seconds is None else max_age_seconds
+    try:
+        fetched_dt = datetime.fromisoformat(snapshot.fetched_at)
+        if fetched_dt.tzinfo is None:
+            fetched_dt = fetched_dt.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - fetched_dt).total_seconds()
+        return age > limit
+    except Exception:
+        return True
 
 
 def get_snapshot(snapshot_id: str) -> CachedSnapshot | None:

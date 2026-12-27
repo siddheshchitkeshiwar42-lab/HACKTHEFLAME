@@ -12,7 +12,15 @@ from urllib.parse import quote_plus, urljoin, urlparse
 import httpx
 from bs4 import BeautifulSoup
 
+from app.extraction.dates import detect_outdated_markers, normalize_iso_date
 from app.extraction.fetcher import fetch_html
+from app.extraction.sanitizer import sanitize_prompt_injection, strip_hidden_html
+from app.search.bias import (
+    detect_bias_signals,
+    is_comparison_query,
+    is_likely_official_site,
+    is_official_fact_query,
+)
 
 TAVILY_URL = "https://api.tavily.com/search"
 EXA_URL = "https://api.exa.ai/search"
@@ -40,13 +48,134 @@ class RawSearchHit:
     published_date: str | None
     trust_score: float
     why_it_fits: str
+    bias_warnings: list[str] | None = None
+
+
+_RECENCY_QUERY_RE = re.compile(
+    r"\b(latest|current|currently|newest|most recent|updated|now|today|effective|revised|after amendments?)\b",
+    re.IGNORECASE,
+)
+_PAST_YEAR_RE = re.compile(r"\b(19\d{2}|20[0-2]\d)\b")
+_VERSION_RE = re.compile(r"\b(v?\d+\.\d+(?:\.\d+)?|v\d+)\b", re.IGNORECASE)
+_QUERY_STOPWORDS = {
+    "the", "and", "for", "with", "what", "which", "latest", "current", "currently",
+    "newest", "recent", "most", "how", "when", "does", "from", "into", "updated",
+    "now", "today", "effective", "revised",
+}
+
+
+def is_recency_query(query: str, freshness: Any = None) -> bool:
+    """Return True when freshness is requested or the query asks for latest/current."""
+    if _freshness_to_days(freshness) is not None:
+        return True
+    if _PAST_YEAR_RE.search(query) or _VERSION_RE.search(query):
+        return False
+    return bool(_RECENCY_QUERY_RE.search(query))
+
+
+def extract_target_year_or_version(query: str) -> tuple[str | None, str | None]:
+    ym = _PAST_YEAR_RE.search(query)
+    vm = _VERSION_RE.search(query)
+    return (ym.group(1) if ym else None, vm.group(1).lower() if vm else None)
+
+
+def _infer_ranking_date(hit: RawSearchHit) -> str | None:
+    """Use published_date, or extract a YYYY-MM-DD / YYYY from title/snippet/url for ranking only."""
+    if hit.published_date:
+        return hit.published_date
+    text = f"{hit.title} {hit.snippet} {hit.url}"
+    m_full = re.search(r"\b(19\d{2}|20[0-2]\d)-\d{2}-\d{2}\b", text)
+    if m_full:
+        return m_full.group(0)
+    years = [int(y) for y in re.findall(r"\b(19\d{2}|20[0-2]\d)\b", text)]
+    if years:
+        return f"{max(years)}-01-01"
+    return None
+
+
+def _recency_bonus(published_date: str | None) -> float:
+    """Return 0.0..0.55 based on age; unknown dates get 0.0."""
+    if not published_date:
+        return 0.0
+    try:
+        pub = datetime.strptime(published_date[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (datetime.now(timezone.utc) - pub).total_seconds() / 86400.0)
+        if age_days <= 30:
+            return 0.55
+        if age_days <= 180:
+            return 0.42
+        if age_days <= 365:
+            return 0.30
+        if age_days <= 730:
+            return 0.15
+        return 0.0
+    except Exception:
+        return 0.0
+
+
+def rank_by_freshness_and_relevance(
+    hits: list[RawSearchHit],
+    query: str,
+    freshness: Any = None,
+    max_results: int = 10,
+    role: str | None = None,
+) -> tuple[list[RawSearchHit], list[str]]:
+    """Rank by relevance + recency (or past year/version) and flag deprecated pages."""
+    query_terms = [
+        t for t in re.findall(r"[a-z0-9_]+", query.lower())
+        if len(t) >= 2 and t not in _QUERY_STOPWORDS
+    ]
+    role_terms = (
+        [t for t in re.findall(r"[a-z0-9_]+", role.lower()) if len(t) >= 2 and t not in _QUERY_STOPWORDS]
+        if role
+        else []
+    )
+    q_set = set(query_terms)
+    r_set = set(role_terms)
+    target_year, target_version = extract_target_year_or_version(query)
+    want_recency = is_recency_query(query, freshness)
+    warnings: list[str] = []
+
+    scored: list[tuple[float, int, RawSearchHit]] = []
+    for idx, hit in enumerate(hits):
+        hay_tokens = set(re.findall(r"[a-z0-9_]+", f"{hit.title} {hit.snippet}".lower()))
+        rel = (len(q_set & hay_tokens) / len(q_set)) if q_set else 0.5
+        role_rel = (len(r_set & hay_tokens) / len(r_set)) if r_set else 0.0
+        score = rel + (role_rel * 0.35) + (hit.trust_score * 0.25)
+
+        if target_year or target_version:
+            hay_str = f"{hit.title} {hit.snippet} {hit.url} {hit.published_date or ''}".lower()
+            matched_target = False
+            if target_year and target_year in hay_str:
+                matched_target = True
+            if target_version and target_version in hay_str:
+                matched_target = True
+            if matched_target:
+                score += 0.60
+        elif want_recency and rel > 0.0:
+            # Scale recency by relevance so an unrelated new page cannot win
+            rank_date = _infer_ranking_date(hit)
+            score += _recency_bonus(rank_date) * min(1.0, rel * 1.5)
+
+        if hit.bias_warnings and is_comparison_query(query):
+            score -= 0.50
+
+        outdated_reasons = detect_outdated_markers(hit.title, hit.snippet)
+        if outdated_reasons:
+            reason_str = "; ".join(outdated_reasons)
+            score -= 0.45
+            warnings.append(f"outdated source ({hit.url}): {reason_str}")
+            if "outdated" not in hit.why_it_fits.lower():
+                hit.why_it_fits = f"{hit.why_it_fits} [warning: {reason_str}]"[:300]
+
+        scored.append((score, -idx, hit))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:max_results]], warnings
 
 
 def _normalize_date(raw: Any) -> str | None:
-    if not raw or not isinstance(raw, str):
-        return None
-    m = _DATE_RE.match(raw.strip())
-    return m.group(0) if m else None
+    return normalize_iso_date(raw)
 
 
 def _compute_trust_score(url: str, raw_score: float | None = None) -> float:
@@ -97,6 +226,56 @@ def _freshness_to_days(freshness: str | dict[str, Any] | None) -> int | None:
     return mapping.get(f)
 
 
+def apply_bias_adjustment(
+    hits: list[RawSearchHit],
+    query: str,
+) -> tuple[list[RawSearchHit], list[str]]:
+    """Flag biased sources with warnings and rank them lower on comparison queries."""
+    comparison = is_comparison_query(query)
+    official_fact = is_official_fact_query(query)
+    warnings: list[str] = []
+
+    scored: list[tuple[float, int, RawSearchHit]] = []
+    for idx, hit in enumerate(hits):
+        reasons = detect_bias_signals(hit.url, hit.title, hit.snippet)
+        is_official = official_fact and is_likely_official_site(hit.url, query)
+
+        # Do not penalise an official site for facts it is the authority on (e.g. its own pricing/docs)
+        if is_official:
+            hit.bias_warnings = []
+            rank_score = hit.trust_score
+        else:
+            hit.bias_warnings = reasons
+            if reasons:
+                reason_str = "; ".join(reasons)
+                warnings.append(f"possibly biased source ({hit.url}): {reason_str}")
+                if "bias:" not in hit.why_it_fits:
+                    hit.why_it_fits = f"{hit.why_it_fits} [warning: {reason_str}]"[:300]
+            if comparison and reasons:
+                # Penalise flagged pages on "best"/comparison queries so independent sources rank higher
+                penalty = min(0.6, 0.25 * len(reasons))
+                hit.trust_score = round(max(0.05, hit.trust_score - penalty), 2)
+                rank_score = hit.trust_score - 0.5
+            else:
+                rank_score = hit.trust_score
+
+        scored.append((rank_score, -idx, hit))
+
+    if comparison:
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    adjusted = [item[2] for item in scored]
+    for hit in adjusted:
+        clean_title, t_warn = sanitize_prompt_injection(hit.title, page_context=hit.title)
+        clean_snip, s_warn = sanitize_prompt_injection(hit.snippet, page_context=hit.title)
+        hit.title = clean_title
+        hit.snippet = clean_snip
+        for w in t_warn + s_warn:
+            warnings.append(f"injection warning ({hit.url}): {w}")
+
+    return adjusted, warnings
+
+
 def _search_site_url(
     search_url: str,
     query: str,
@@ -109,9 +288,10 @@ def _search_site_url(
     sep = "&" if "?" in search_url else "?"
     target_url = f"{search_url}{sep}q={quote_plus(query)}"
     fetched = fetch_html(target_url, account=account)
-    soup = BeautifulSoup(fetched.html, "html.parser")
+    soup = BeautifulSoup(strip_hidden_html(fetched.html), "html.parser")
 
     query_terms = set(re.findall(r"[a-z0-9_]+", query.lower()))
+    role_terms = set(re.findall(r"[a-z0-9_]+", role.lower())) if role else set()
     seen_urls: set[str] = set()
     scored_hits: list[tuple[float, RawSearchHit]] = []
 
@@ -130,9 +310,11 @@ def _search_site_url(
         snippet = parent_text[:300]
         haystack = set(re.findall(r"[a-z0-9_]+", f"{title} {snippet}".lower()))
         overlap = len(query_terms & haystack) / max(1, len(query_terms))
+        role_overlap = (len(role_terms & haystack) / len(role_terms)) if role_terms else 0.0
+        combined_overlap = overlap + (role_overlap * 0.5)
         scored_hits.append(
             (
-                overlap,
+                combined_overlap,
                 RawSearchHit(
                     title=title,
                     url=abs_url,
@@ -248,11 +430,17 @@ def search_web(
     if not query.strip():
         raise ValueError("Search query must not be empty")
 
+    candidate_limit = (
+        min(20, max(max_results * 2, max_results + 5))
+        if is_recency_query(query, freshness)
+        else max_results
+    )
+
     if source and isinstance(source, dict) and source.get("search_url"):
         return "site", _search_site_url(
             str(source["search_url"]),
             query=query,
-            max_results=max_results,
+            max_results=candidate_limit,
             role=role,
             freshness=freshness,
             account=account,
@@ -275,11 +463,11 @@ def search_web(
     if provider == "tavily":
         if not tavily_key:
             raise RuntimeError("SEARCH_PROVIDER=tavily but TAVILY_API_KEY is not set.")
-        return "tavily", _search_tavily(query, tavily_key, max_results, role, freshness)
+        return "tavily", _search_tavily(query, tavily_key, candidate_limit, role, freshness)
 
     if provider == "exa":
         if not exa_key:
             raise RuntimeError("SEARCH_PROVIDER=exa but EXA_API_KEY is not set.")
-        return "exa", _search_exa(query, exa_key, max_results, role, freshness)
+        return "exa", _search_exa(query, exa_key, candidate_limit, role, freshness)
 
     raise ValueError(f"Unsupported SEARCH_PROVIDER: {provider!r} (expected 'tavily', 'exa', or 'auto')")
