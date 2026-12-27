@@ -37,7 +37,7 @@ def inspect_endpoint(payload: InspectRequest) -> InspectResponse:
     try:
         return inspect_page(url=payload.url, query=payload.query, account=payload.account)
     except ValueError as exc:
-        logger.warning("inspect 400 url=%s err=%s", payload.url, exc)
+        logger.warning("POST /inspect 400 for %s: %s", payload.url, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code

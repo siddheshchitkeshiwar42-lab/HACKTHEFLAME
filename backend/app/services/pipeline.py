@@ -5,12 +5,20 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
+
 from app.adapters.sec import balance_sheet_url, filing_folder_url
 from app.adapters.sec_xbrl import fetch_sec_balance_sheet_markdown, parse_sec_filing_url
-from app.database.cache import get_latest_snapshot_by_url, get_snapshot, save_snapshot
+from app.database.cache import (
+    get_latest_snapshot_by_url,
+    get_snapshot,
+    is_snapshot_expired,
+    save_snapshot,
+)
 from app.extraction.cleaner import clean_html
 from app.extraction.fetcher import fetch_html, validate_public_url
 from app.extraction.pdf_parser import fetch_and_extract_pdf_markdown, is_pdf_url
+from app.extraction.sanitizer import sanitize_prompt_injection, strip_hidden_html
 from app.metrics.tokens import count_tokens
 from app.models import (
     FindResponse,
@@ -29,18 +37,38 @@ from app.retrieval.version_select import release_index_slice
 from app.retrieval.ranker import rank_sections
 from app.retrieval.selector import select_within_budget
 from app.retrieval.splitter import Section, split_markdown
-from app.search.provider import search_web
+from app.search.bias import detect_bias_signals, is_likely_official_site, is_official_fact_query
+from app.search.provider import (
+    apply_bias_adjustment,
+    is_recency_query,
+    rank_by_freshness_and_relevance,
+    search_web,
+)
 
 
 def _to_warning_items(messages: list[str]) -> list[WarningItem]:
     items: list[WarningItem] = []
     for msg in messages:
         lower = msg.lower()
-        if "login" in lower or "401" in lower or "403" in lower:
+        if "injection" in lower:
+            code = "injection"
+        elif (
+            "login" in lower
+            or "401" in lower
+            or "403" in lower
+            or "paywall" in lower
+        ):
             code = "login_required"
         elif "not found" in lower or "404" in lower:
             code = "not_found"
-        elif "truncat" in lower or "partial" in lower or "empty" in lower:
+        elif (
+            "outdated" in lower
+            or "deprecated" in lower
+            or "archived" in lower
+            or "superseded" in lower
+        ):
+            code = "outdated"
+        elif "truncat" in lower or "partial" in lower or "empty" in lower or "unreadable" in lower:
             code = "partial"
         else:
             code = "other"
@@ -65,6 +93,10 @@ def find_pages(
         source=source,
         account=account,
     )
+    hits, bias_warnings = apply_bias_adjustment(hits, query)
+    hits, freshness_warnings = rank_by_freshness_and_relevance(
+        hits, query=query, freshness=freshness, max_results=min(max_results, 10), role=role
+    )
     results = [
         FindResultItem(
             url=h.url,
@@ -78,7 +110,7 @@ def find_pages(
             trust_score=h.trust_score,
             why_it_fits=h.why_it_fits,
         )
-        for h in hits[:10]
+        for h in hits
     ]
     if not source and not account and is_multihop_query(query):
         try:
@@ -103,7 +135,7 @@ def find_pages(
             ]
             seen_urls = {item.url for item in mh_items}
             results = [*mh_items, *[r for r in results if r.url not in seen_urls]][:10]
-    warnings: list[WarningItem] = []
+    warnings: list[WarningItem] = _to_warning_items(bias_warnings + freshness_warnings)
     if not results:
         warnings.append(WarningItem(code="not_found", detail="Search provider returned 0 results for this query."))
 
@@ -123,6 +155,8 @@ def inspect_page(
     account: dict[str, Any] | None = None,
 ) -> InspectResponse:
     """Fetch, clean, split, rank, cache, and return a page outline without full body text."""
+    validate_public_url(url)
+
     # For SEC EDGAR filing archive URLs, fetch exact XBRL balance sheet facts directly
     if parse_sec_filing_url(url) is not None:
         xbrl_md = fetch_sec_balance_sheet_markdown(url)
@@ -150,26 +184,7 @@ def inspect_page(
                 sections=sections,
                 query=query,
             )
-            outline = [
-                OutlineItem(
-                    slice_id=item.section.slice_id,
-                    kind=item.section.kind,
-                    title=item.section.heading,
-                    tokens=item.section.token_count,
-                    heading=item.section.heading,
-                    heading_path=item.section.heading_path,
-                    level=item.section.level,
-                    score=item.score,
-                    relevance_score=item.score,
-                    summary=" ".join(
-                        ln.strip()
-                        for ln in item.section.text.splitlines()
-                        if ln.strip() and not ln.lstrip().startswith("#")
-                    )[:180],
-                    token_count=item.section.token_count,
-                )
-                for item in ranked
-            ]
+            outline = _build_outline(ranked)
             resp_tok = count_tokens(json.dumps([i.model_dump() for i in outline]))
             return InspectResponse(
                 url=url,
@@ -199,26 +214,7 @@ def inspect_page(
             sections=sections,
             query=query,
         )
-        outline = [
-            OutlineItem(
-                slice_id=item.section.slice_id,
-                kind=item.section.kind,
-                title=item.section.heading,
-                tokens=item.section.token_count,
-                heading=item.section.heading,
-                heading_path=item.section.heading_path,
-                level=item.section.level,
-                score=item.score,
-                relevance_score=item.score,
-                summary=" ".join(
-                    ln.strip()
-                    for ln in item.section.text.splitlines()
-                    if ln.strip() and not ln.lstrip().startswith("#")
-                )[:180],
-                token_count=item.section.token_count,
-            )
-            for item in ranked
-        ]
+        outline = _build_outline(ranked)
         resp_tok = count_tokens(json.dumps([i.model_dump() for i in outline]))
         return InspectResponse(
             url=url,
@@ -233,13 +229,56 @@ def inspect_page(
             warnings=_to_warning_items(pdf_warns),
         )
 
-    fetched = fetch_html(url, account=account)
+    cached = get_latest_snapshot_by_url(url)
+    want_fresh = is_recency_query(query, None)
+
+    if cached is not None and want_fresh and not is_snapshot_expired(cached):
+        ranked = rank_sections(cached.sections, query)[:200]
+        outline = _build_outline(ranked)
+        return InspectResponse(
+            url=cached.url,
+            final_url=cached.final_url,
+            title=cached.title,
+            snapshot_id=cached.snapshot_id,
+            outline=outline,
+            sections=outline,
+            raw_tokens=cached.raw_tokens,
+            clean_tokens=cached.clean_tokens,
+            response_tokens=count_tokens(json.dumps([i.model_dump() for i in outline])),
+            warnings=_to_warning_items(cached.warnings),
+        )
+
+    try:
+        fetched = fetch_html(url, account=account)
+    except (httpx.HTTPError, ValueError) as exc:
+        if cached is not None:
+            ranked = rank_sections(cached.sections, query)[:200]
+            outline = _build_outline(ranked)
+            warn_list = list(cached.warnings) + [f"may be outdated: refetch failed ({exc})"]
+            return InspectResponse(
+                url=cached.url,
+                final_url=cached.final_url,
+                title=cached.title,
+                snapshot_id=cached.snapshot_id,
+                outline=outline,
+                sections=outline,
+                raw_tokens=cached.raw_tokens,
+                clean_tokens=cached.clean_tokens,
+                response_tokens=count_tokens(json.dumps([i.model_dump() for i in outline])),
+                warnings=_to_warning_items(warn_list),
+            )
+        raise
     cleaned = clean_html(
         html=fetched.html,
         final_url=fetched.final_url,
         url=fetched.url,
         warnings=fetched.warnings,
+        status_code=fetched.status_code,
     )
+    if cleaned.markdown and not (is_official_fact_query(query) and is_likely_official_site(cleaned.final_url, query)):
+        bias_reasons = detect_bias_signals(cleaned.final_url, cleaned.title or "", cleaned.markdown[:4000])
+        if bias_reasons:
+            cleaned.warnings.append(f"possibly biased source: {'; '.join(bias_reasons)}")
     sections = split_markdown(cleaned.markdown)
     effective_query = slot_query_for_page(query, cleaned.title, cleaned.final_url or url)
     minimal_section: Section | None = None
@@ -320,6 +359,12 @@ def inspect_page(
                 minimal_text = p_res["evidence"]
                 minimal_kind = "section"
         if minimal_text:
+            minimal_text, m_inj_warns = sanitize_prompt_injection(
+                minimal_text, page_context=cleaned.title or ""
+            )
+            for w in m_inj_warns:
+                if w not in cleaned.warnings:
+                    cleaned.warnings.append(w)
             first_line = minimal_text.splitlines()[0].strip()[:80] or "Minimal evidence"
             minimal_section = Section(
                 slice_id="m0",
@@ -346,10 +391,34 @@ def inspect_page(
         clean_tokens=cleaned.clean_tokens,
         warnings=cleaned.warnings,
         sections=cached_sections,
+        source_date=cleaned.source_date,
         query=effective_query,
     )
 
-    query_terms = {t for t in effective_query.lower().split() if len(t) > 1}
+    outline = _build_outline(ranked, minimal_section=minimal_section, query=effective_query)
+    outline_payload = json.dumps([item.model_dump() for item in outline])
+    response_tokens = count_tokens(outline_payload)
+
+    return InspectResponse(
+        url=cleaned.url,
+        final_url=cleaned.final_url,
+        title=cleaned.title,
+        snapshot_id=snapshot_id,
+        outline=outline,
+        sections=outline,
+        raw_tokens=cleaned.raw_tokens,
+        clean_tokens=cleaned.clean_tokens,
+        response_tokens=response_tokens,
+        warnings=_to_warning_items(cleaned.warnings),
+    )
+
+
+def _build_outline(
+    ranked,
+    minimal_section: Section | None = None,
+    query: str = "",
+) -> list[OutlineItem]:
+    query_terms = {t for t in query.lower().split() if len(t) > 1}
     outline = []
     if minimal_section is not None:
         m_lines = [ln.strip() for ln in minimal_section.text.splitlines() if ln.strip()]
@@ -398,22 +467,7 @@ def inspect_page(
                 token_count=sec.token_count,
             )
         )
-
-    outline_payload = json.dumps([item.model_dump() for item in outline])
-    response_tokens = count_tokens(outline_payload)
-
-    return InspectResponse(
-        url=cleaned.url,
-        final_url=cleaned.final_url,
-        title=cleaned.title,
-        snapshot_id=snapshot_id,
-        outline=outline,
-        sections=outline,
-        raw_tokens=cleaned.raw_tokens,
-        clean_tokens=cleaned.clean_tokens,
-        response_tokens=response_tokens,
-        warnings=_to_warning_items(cleaned.warnings),
-    )
+    return outline
 
 
 def open_slice(
@@ -433,6 +487,30 @@ def open_slice(
         if snapshot_id:
             raw_warnings.append(f"Snapshot {snapshot_id!r} not found; falling back to cache/refetch.")
         snapshot = get_latest_snapshot_by_url(url)
+        if snapshot is not None and is_recency_query(query, None) and is_snapshot_expired(snapshot):
+            try:
+                fetched = fetch_html(url, account=account)
+                cleaned = clean_html(
+                    html=fetched.html,
+                    final_url=fetched.final_url,
+                    url=fetched.url,
+                    warnings=fetched.warnings,
+                    status_code=fetched.status_code,
+                )
+                sections = split_markdown(cleaned.markdown)
+                new_id = save_snapshot(
+                    url=cleaned.url,
+                    final_url=cleaned.final_url,
+                    title=cleaned.title,
+                    raw_tokens=cleaned.raw_tokens,
+                    clean_tokens=cleaned.clean_tokens,
+                    warnings=cleaned.warnings,
+                    sections=sections,
+                    source_date=cleaned.source_date,
+                )
+                snapshot = get_snapshot(new_id)
+            except (httpx.HTTPError, ValueError) as exc:
+                raw_warnings.append(f"may be outdated: refetch failed ({exc})")
 
     if snapshot is None:
         fetched = fetch_html(url, account=account)
@@ -441,6 +519,7 @@ def open_slice(
             final_url=fetched.final_url,
             url=fetched.url,
             warnings=fetched.warnings,
+            status_code=fetched.status_code,
         )
         sections = split_markdown(cleaned.markdown)
         new_id = save_snapshot(
@@ -451,7 +530,7 @@ def open_slice(
             clean_tokens=cleaned.clean_tokens,
             warnings=cleaned.warnings,
             sections=sections,
-            query=query,
+            source_date=cleaned.source_date,
         )
         snapshot = get_snapshot(new_id)
         assert snapshot is not None
@@ -473,7 +552,7 @@ def open_slice(
             slice_id=target.slice_id,
             kind=target.kind,
             content=selected_text,
-            date=None,
+            date=snapshot.source_date,
             heading=target.heading,
             heading_path=target.heading_path,
             text=selected_text,
@@ -488,7 +567,6 @@ def open_slice(
         )
 
     effective_query = query.strip() or snapshot.query
-    # Keep large tables compact so /open returns header + matching rows instead of whole table
     effective_budget = max_tokens
     if target.kind == "table" and target.token_count > 600 and effective_query:
         effective_budget = min(max_tokens, 450)
@@ -507,7 +585,7 @@ def open_slice(
         slice_id=target.slice_id,
         kind=target.kind,
         content=selected.text,
-        date=None,
+        date=snapshot.source_date,
         heading=target.heading,
         heading_path=target.heading_path,
         text=selected.text,

@@ -1,4 +1,4 @@
-"""Safe HTTP/HTTPS page fetcher with SSRF, redirect, size, and timeout guards."""
+"""Safe HTTP/HTTPS page fetcher with SSRF, redirect, retry, size, and timeout guards."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ from urllib.parse import urljoin, urlparse
 import httpx
 
 MAX_REDIRECTS = 5
-MAX_RESPONSE_BYTES = 15 * 1024 * 1024  # 15 MB (full SEC 10-K filings)
+MAX_RESPONSE_BYTES = 15 * 1024 * 1024  # 15 MB (handles large 10-K filings)
 REQUEST_TIMEOUT_S = 20.0
 USER_AGENT = os.getenv(
     "AGENTSEEK_USER_AGENT",
-    "AgentSeekHackathon admin@agentseek.example",
+    "AgentSeek/1.0 (siddheshchitkeshiwar42@gmail.com)",
 )
 
 
@@ -73,7 +73,7 @@ def validate_public_url(url: str) -> str:
 
 
 def fetch_html(url: str, account: dict[str, str] | None = None) -> FetchResult:
-    """Fetch HTML safely with redirect validation, size limit, and timeout."""
+    """Fetch HTML safely with redirect validation, retry, size limit, and timeout."""
     warnings: list[str] = []
     current_url = validate_public_url(url)
     origin_host = (urlparse(current_url).hostname or "").lower()
@@ -112,6 +112,16 @@ def fetch_html(url: str, account: dict[str, str] | None = None) -> FetchResult:
                             last_exc = None
                             break
 
+                        if response.status_code in {401, 403}:
+                            return FetchResult(
+                                url=url,
+                                final_url=current_url,
+                                html="",
+                                status_code=response.status_code,
+                                content_type=response.headers.get("content-type", "").lower(),
+                                warnings=[],
+                            )
+
                         response.raise_for_status()
 
                         content_type = response.headers.get("content-type", "").lower()
@@ -124,13 +134,9 @@ def fetch_html(url: str, account: dict[str, str] | None = None) -> FetchResult:
                             warnings.append(f"Unexpected content-type: {content_type}")
 
                         content_length = response.headers.get("content-length")
-                        if (
-                            content_length
-                            and content_length.isdigit()
-                            and int(content_length) > MAX_RESPONSE_BYTES
-                        ):
-                            raise ValueError(
-                                f"Response too large ({content_length} bytes > {MAX_RESPONSE_BYTES} limit)"
+                        if content_length and content_length.isdigit() and int(content_length) > MAX_RESPONSE_BYTES:
+                            warnings.append(
+                                f"Large response ({content_length} bytes); truncating at {MAX_RESPONSE_BYTES} bytes"
                             )
 
                         chunks: list[bytes] = []
