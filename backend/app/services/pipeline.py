@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from app.adapters.sec import balance_sheet_url, filing_folder_url
 from app.adapters.sec_xbrl import fetch_sec_balance_sheet_markdown, parse_sec_filing_url
 from app.database.cache import get_latest_snapshot_by_url, get_snapshot, save_snapshot
 from app.extraction.cleaner import clean_html
@@ -101,6 +102,16 @@ def inspect_page(
     # For SEC EDGAR filing archive URLs, fetch exact XBRL balance sheet facts directly
     if parse_sec_filing_url(url) is not None:
         xbrl_md = fetch_sec_balance_sheet_markdown(url)
+        if not xbrl_md:
+            folder = filing_folder_url(url)
+            if folder:
+                try:
+                    summary_fetch = fetch_html(folder + "/FilingSummary.xml", account=account)
+                    bs_url = balance_sheet_url(summary_fetch.html, folder)
+                    if bs_url:
+                        url = bs_url
+                except Exception:
+                    pass
         if xbrl_md:
             sections = split_markdown(xbrl_md)
             ranked = rank_sections(sections, query)[:12]

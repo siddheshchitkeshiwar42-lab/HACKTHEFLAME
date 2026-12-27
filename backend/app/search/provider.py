@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlparse
 
@@ -13,6 +16,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.extraction.fetcher import fetch_html
+from app.extraction.resilient import is_bad_host
 from app.retrieval.version_select import source_rank
 
 TAVILY_URL = "https://api.tavily.com/search"
@@ -41,7 +45,7 @@ _HIGH_TRUST_HOSTS = (
     "supremecourt.gov",
     "law.cornell.edu",
     "courtlistener.com",
-    "justia.com",
+    "static.case.law",
 )
 
 _US_REPORT_RE = re.compile(r"\b(\d{1,4})\s+U\.?\s*S\.?\s+(\d{1,4})\b")
@@ -86,8 +90,112 @@ def _wiki_fallback_hits(query: str, role: str | None, freshness: Any, limit: int
     return hits
 _COURT_QUERY_RE = re.compile(r"\b(v\.|F\.3d|F\.2d|U\.S\.|supported or contradicted|majority opinion|backs? the claim)\b", re.IGNORECASE)
 _PEP_QUERY_RE = re.compile(r"\b(python enhancement proposal|python proposal|python standard-library retirement|accepted python proposal)\b", re.IGNORECASE)
-_ACCEPTED_COURT_HOSTS = ("law.cornell.edu", "courtlistener.com", "justia.com", "supremecourt.gov")
+_ACCEPTED_COURT_HOSTS = ("law.cornell.edu", "courtlistener.com", "supremecourt.gov", "static.case.law")
 _REJECTED_SECONDARY_HOSTS = ("wikipedia.org", "oyez.org", "britannica.com", "sparknotes.com", "casebriefs.com", "docs.python.org")
+_BLOCKED_OR_SLOW_HOSTS = (
+    "justia.com",
+    "statcan.gc.ca",
+    "biography.com",
+    "olympics.fandom.com",
+    "thesoccerworldcups.com",
+    "releaserun.com",
+    "olympics.com",
+)
+_SEARCH_CACHE_TTL_S = 6 * 3600
+
+
+def _search_cache_path() -> Path:
+    custom = os.getenv("AGENTSEEK_SEARCH_CACHE", "").strip()
+    if custom:
+        return Path(custom)
+    return Path(__file__).resolve().parents[2] / "data" / "search_cache.json"
+
+
+def _search_cache_key(
+    provider: str,
+    query: str,
+    role: str | None,
+    freshness: Any,
+    max_results: int,
+) -> str:
+    payload = json.dumps(
+        {
+            "p": provider,
+            "q": " ".join(query.lower().split()),
+            "r": (role or "").lower().strip(),
+            "f": freshness,
+            "m": min(max_results, 10),
+        },
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _load_cached_hits(key: str) -> list[RawSearchHit] | None:
+    path = _search_cache_path()
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        entry = raw.get(key)
+        if not isinstance(entry, dict):
+            return None
+        ts = float(entry.get("ts", 0.0))
+        if (datetime.now(timezone.utc).timestamp() - ts) > _SEARCH_CACHE_TTL_S:
+            return None
+        return [RawSearchHit(**item) for item in entry.get("hits", [])]
+    except Exception:
+        return None
+
+
+def _save_cached_hits(key: str, hits: list[RawSearchHit]) -> None:
+    path = _search_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw: dict[str, Any] = {}
+        if path.exists():
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        raw[key] = {
+            "ts": datetime.now(timezone.utc).timestamp(),
+            "hits": [asdict(h) for h in hits],
+        }
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(raw), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+def _host_health_adjustment(url: str) -> float:
+    """Demote hosts that just failed (runtime cooldown) or repeatedly block/timeout."""
+    host = (urlparse(url).hostname or "").lower()
+    if is_bad_host(url):
+        return -0.45
+    if any(host == b or host.endswith("." + b) for b in _BLOCKED_OR_SLOW_HOSTS):
+        return -0.35
+    return 0.0
+
+
+def _demote_bad_hits(hits: list[RawSearchHit]) -> list[RawSearchHit]:
+    """Apply runtime BAD_HOST and known blocked/slow host demotion and re-sort."""
+    adjusted: list[RawSearchHit] = []
+    for h in hits:
+        adj = _host_health_adjustment(h.url)
+        new_score = round(min(1.0, max(0.0, h.trust_score + adj)), 2) if adj else h.trust_score
+        adjusted.append(
+            RawSearchHit(
+                title=h.title,
+                url=h.url,
+                snippet=h.snippet,
+                published_date=h.published_date,
+                trust_score=new_score,
+                why_it_fits=h.why_it_fits,
+            )
+        )
+    adjusted.sort(key=lambda h: h.trust_score, reverse=True)
+    return adjusted
 
 
 def _accepted_source_adjustment(url: str, query: str) -> float:
@@ -464,35 +572,43 @@ def search_web(
     if provider == "tavily":
         if not tavily_key:
             raise RuntimeError("SEARCH_PROVIDER=tavily but TAVILY_API_KEY is not set.")
-        hits = _search_tavily(query, tavily_key, max_results, role, freshness)
-        direct = _direct_us_report_hit(query, role, freshness)
-        if direct and all(h.url != direct.url for h in hits):
-            hits = [direct, *hits][: min(max_results, 10)]
-        if _MULTIHOP_QUERY_RE.search(query):
-            seen = {h.url for h in hits}
-            for wh in _wiki_fallback_hits(query, role, freshness, limit=3):
-                if wh.url not in seen:
-                    hits.append(wh)
-                    seen.add(wh.url)
-            hits = hits[: min(max_results, 10)]
-        hits.sort(key=lambda h: h.trust_score, reverse=True)
-        return "tavily", hits
+        cache_key = _search_cache_key("tavily", query, role, freshness, max_results)
+        hits = None if account else _load_cached_hits(cache_key)
+        if hits is None:
+            hits = _search_tavily(query, tavily_key, max_results, role, freshness)
+            direct = _direct_us_report_hit(query, role, freshness)
+            if direct and all(h.url != direct.url for h in hits):
+                hits = [direct, *hits][: min(max_results, 10)]
+            if _MULTIHOP_QUERY_RE.search(query):
+                seen = {h.url for h in hits}
+                for wh in _wiki_fallback_hits(query, role, freshness, limit=3):
+                    if wh.url not in seen:
+                        hits.append(wh)
+                        seen.add(wh.url)
+                hits = hits[: min(max_results, 10)]
+            if not account:
+                _save_cached_hits(cache_key, hits)
+        return "tavily", _demote_bad_hits(hits)
 
     if provider == "exa":
         if not exa_key:
             raise RuntimeError("SEARCH_PROVIDER=exa but EXA_API_KEY is not set.")
-        hits = _search_exa(query, exa_key, max_results, role, freshness)
-        direct = _direct_us_report_hit(query, role, freshness)
-        if direct and all(h.url != direct.url for h in hits):
-            hits = [direct, *hits][: min(max_results, 10)]
-        if _MULTIHOP_QUERY_RE.search(query):
-            seen = {h.url for h in hits}
-            for wh in _wiki_fallback_hits(query, role, freshness, limit=3):
-                if wh.url not in seen:
-                    hits.append(wh)
-                    seen.add(wh.url)
-            hits = hits[: min(max_results, 10)]
-        hits.sort(key=lambda h: h.trust_score, reverse=True)
-        return "exa", hits
+        cache_key = _search_cache_key("exa", query, role, freshness, max_results)
+        hits = None if account else _load_cached_hits(cache_key)
+        if hits is None:
+            hits = _search_exa(query, exa_key, max_results, role, freshness)
+            direct = _direct_us_report_hit(query, role, freshness)
+            if direct and all(h.url != direct.url for h in hits):
+                hits = [direct, *hits][: min(max_results, 10)]
+            if _MULTIHOP_QUERY_RE.search(query):
+                seen = {h.url for h in hits}
+                for wh in _wiki_fallback_hits(query, role, freshness, limit=3):
+                    if wh.url not in seen:
+                        hits.append(wh)
+                        seen.add(wh.url)
+                hits = hits[: min(max_results, 10)]
+            if not account:
+                _save_cached_hits(cache_key, hits)
+        return "exa", _demote_bad_hits(hits)
 
     raise ValueError(f"Unsupported SEARCH_PROVIDER: {provider!r} (expected 'tavily', 'exa', or 'auto')")
